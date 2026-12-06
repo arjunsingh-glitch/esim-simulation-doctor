@@ -1,0 +1,73 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: * two supplies wired in parallel through an inductor
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+Initial Transient Solution
+--------------------------
+
+Node                                   Voltage
+----                                   -------
+a                                            5
+b                                          3.3
+l1#branch                                0.017
+v2#branch                                0.017
+v1#branch                               -0.022
+
+
+No. of Data Rows : 108
+ASCII raw file "plot_data.raw"
+ASCII raw file "07_voltage_source_loop.raw"
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+No. of Data Columns : 6  
+
+Initial Transient Solution
+--------------------------
+
+Node                                   Voltage
+----                                   -------
+a                                            5
+b                                          3.3
+l1#branch                             -1.7e+12
+v2#branch                             -1.7e+12
+v1#branch                              1.7e+12
+
+
+No. of Data Rows : 108
+
+Total analysis time (seconds) = 0.0028224
+
+Total elapsed time (seconds) = 0.013 
+
+Total DRAM available = 11995.867 MB.
+DRAM currently available = 4004.598 MB.
+Maximum ngspice program size =    9.785 MB.
+Current ngspice program size =    9.785 MB.
+
+Warning: singular matrix:  check node l1#branch
+
+Note: Starting dynamic gmin stepping
+Warning: singular matrix:  check node l1#branch
+
+Warning: Dynamic gmin stepping failed
+Note: Starting true gmin stepping
+Warning: singular matrix:  check node l1#branch
+
+Warning: singular matrix:  check node l1#branch
+
+Warning: singular matrix:  check node l1#branch
+
+Warning: singular matrix:  check node l1#branch
+
+Warning: True gmin stepping failed
+Note: Starting source stepping
+Warning: source stepping failed
+Note: Transient op started
+Note: Transient op finished successfully

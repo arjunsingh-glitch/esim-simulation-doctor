@@ -1,0 +1,49 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: * rc low-pass filter, 1 khz input (healthy reference)
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+Initial Transient Solution
+--------------------------
+
+Node                                   Voltage
+----                                   -------
+in                                           0
+out                                          0
+v1#branch                                    0
+
+
+No. of Data Rows : 512
+ASCII raw file "plot_data.raw"
+ASCII raw file "01_healthy_rc_filter.raw"
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+No. of Data Columns : 4  
+
+Initial Transient Solution
+--------------------------
+
+Node                                   Voltage
+----                                   -------
+in                                           0
+out                                          0
+v1#branch                                    0
+
+
+No. of Data Rows : 512
+
+Total analysis time (seconds) = 0.0039626
+
+Total elapsed time (seconds) = 0.015 
+
+Total DRAM available = 11995.867 MB.
+DRAM currently available = 4039.996 MB.
+Maximum ngspice program size =    9.836 MB.
+Current ngspice program size =    9.836 MB.
+

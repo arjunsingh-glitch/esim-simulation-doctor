@@ -1,0 +1,3449 @@
+diff --git a/src/chatbot/sim_doctor/__init__.py b/src/chatbot/sim_doctor/__init__.py
+new file mode 100644
+index 00000000..0a77619a
+--- /dev/null
++++ b/src/chatbot/sim_doctor/__init__.py
+@@ -0,0 +1,24 @@
++"""eSim Simulation Doctor: catch simulations that 'succeed' but are wrong.
++
++from sim_doctor import diagnose, explain
++report = diagnose("/path/to/eSim/project", console_text=console)
++print(explain(report))
++"""
++
++from .explain import explain, offline_explanation
++from .findings import ERROR, INFO, WARNING, Finding
++from .fixes import apply_fixes
++from .report import Report, diagnose
++
++__all__ = [
++    "diagnose",
++    "explain",
++    "offline_explanation",
++    "apply_fixes",
++    "Report",
++    "Finding",
++    "ERROR",
++    "WARNING",
++    "INFO",
++]
++__version__ = "0.1.0"
+diff --git a/src/chatbot/sim_doctor/__main__.py b/src/chatbot/sim_doctor/__main__.py
+new file mode 100644
+index 00000000..dd8a8c90
+--- /dev/null
++++ b/src/chatbot/sim_doctor/__main__.py
+@@ -0,0 +1,5 @@
++import sys
++
++from .cli import main
++
++sys.exit(main())
+diff --git a/src/chatbot/sim_doctor/cli.py b/src/chatbot/sim_doctor/cli.py
+new file mode 100644
+index 00000000..70f26eb2
+--- /dev/null
++++ b/src/chatbot/sim_doctor/cli.py
+@@ -0,0 +1,94 @@
++"""Command line: ``python -m sim_doctor <project-dir | netlist> [options]``.
++
++Exit code: 0 healthy, 1 warnings only, 2 errors found.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++
++from .explain import DEFAULT_MODEL, explain, offline_explanation
++from .findings import ERROR
++from .fixes import apply_fixes
++from .report import diagnose
++
++
++def main(argv=None) -> int:
++    """Run the command line tool; return 0 if healthy, 1 on
++    warnings, 2 on errors.
++    """
++    parser = argparse.ArgumentParser(
++        prog="sim_doctor",
++        description="Find silent simulation problems in an eSim project.",
++    )
++    parser.add_argument(
++        "target", help="eSim project folder, or a .cir.out netlist"
++    )
++    parser.add_argument(
++        "--console", help="file with the ngspice console output of the run"
++    )
++    parser.add_argument(
++        "--pre-only", action="store_true", help="only check the netlist"
++    )
++    parser.add_argument(
++        "--any-age",
++        action="store_true",
++        help="check plot_data.raw even if it is older than the netlist",
++    )
++    parser.add_argument(
++        "--json", action="store_true", help="print the report as JSON"
++    )
++    parser.add_argument(
++        "--ai",
++        action="store_true",
++        help="ask the local Ollama model to explain the findings",
++    )
++    parser.add_argument("--model", default=DEFAULT_MODEL)
++    parser.add_argument(
++        "--fix",
++        action="store_true",
++        help=(
++            "write <name>.doctor.cir.out with the safe fixes and show the diff"
++        ),
++    )
++    args = parser.parse_args(argv)
++
++    console = None
++    if args.console:
++        with open(args.console, encoding="utf-8", errors="replace") as handle:
++            console = handle.read()
++    report = diagnose(
++        args.target,
++        console_text=console,
++        post_run=not args.pre_only,
++        check_age=not args.any_age,
++    )
++
++    if args.json:
++        print(json.dumps(report.to_dict(), indent=2))
++    else:
++        print(
++            explain(report, model=args.model)
++            if args.ai
++            else offline_explanation(report)
++        )
++
++    if args.fix and report.netlist is not None:
++        result = apply_fixes(report.netlist, report.findings, write=True)
++        if result:
++            print("\nSuggested fixes written to", result.path)
++            for line in result.applied:
++                print("  -", line)
++            print("\n" + result.diff)
++        else:
++            print("\nNo automatic fix applies to these findings.")
++
++    if any(f.severity == ERROR for f in report.findings):
++        return 2
++    return 0 if report.healthy else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/chatbot/sim_doctor/console.py b/src/chatbot/sim_doctor/console.py
+new file mode 100644
+index 00000000..5979539a
+--- /dev/null
++++ b/src/chatbot/sim_doctor/console.py
+@@ -0,0 +1,131 @@
++"""Find warnings ngspice printed during a run that still exited with code 0.
++
++eSim treats exit code 0 as success and only explains *failed* runs. But
++ngspice often recovers from trouble and carries on: it steps gmin or the
++sources to force convergence, shrinks the timestep, ignores unknown
++parameters, or drops a model line it could not read. The waveform can then
++be wrong while eSim reports "Simulation completed successfully".
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Dict, List, Tuple
++
++from .findings import INFO, WARNING, Finding
++
++# (code, regex, severity, title, suggestion)
++_PATTERNS: List[Tuple[str, str, str, str, str]] = [
++    (
++        "SD-C01",
++        r"timestep too small",
++        WARNING,
++        "ngspice hit 'timestep too small' but kept going",
++        (
++            "The waveform around that time is unreliable. Look for very fast"
++            " edges (rise/fall time 0), ideal switches, or a missing series"
++            " resistance; give sources a small non-zero rise/fall time."
++        ),
++    ),
++    (
++        "SD-C02",
++        r"gmin stepping|source stepping|trying gmin|trying source",
++        INFO,
++        "ngspice needed gmin/source stepping to find the operating point",
++        (
++            "The circuit was hard to solve at t=0. Check for floating gates, "
++            "missing bias resistors or unrealistic component values."
++        ),
++    ),
++    (
++        "SD-C03",
++        r"(unrecognized|unknown) parameter|parameter .* ignored|"
++        r"model parameter.*not (found|recognized)|model issue on line",
++        WARNING,
++        "ngspice ignored a parameter it did not recognise",
++        (
++            "A model or component parameter was silently dropped, so the part"
++            " behaves with default values for it. If the model comes from"
++            " eSim's library, the model file may need fixing (often a '+'"
++            " continuation line); otherwise check the spelling against the"
++            " ngspice manual."
++        ),
++    ),
++    (
++        "SD-C04",
++        r"warning:.*(ignored|not available)",
++        INFO,
++        "ngspice ignored a line or command",
++        (
++            "Part of the netlist had no effect on the run; make sure it was"
++            " not needed."
++        ),
++    ),
++    (
++        "SD-C05",
++        r"trouble with node|singular matrix|doanalyses|too many iterations",
++        WARNING,
++        "ngspice reported numerical trouble during the run",
++        (
++            "Even though the run finished, results near that point are"
++            " suspect. A node may have no DC path to ground or two ideal"
++            " sources may fight."
++        ),
++    ),
++    (
++        "SD-C06",
++        r"warning:",
++        INFO,
++        "ngspice printed a warning",
++        (
++            "Read the warning; ngspice continued, but the result may differ"
++            " from what the schematic suggests."
++        ),
++    ),
++]
++
++# Lines ngspice prints on every healthy eSim run.
++_BENIGN = re.compile(
++    r"no compatibility mode selected|command 'plot' is not available during "
++    r"batch|^\[esim\]|unusual leading characters|p[sd] = .* is less than w",
++    re.I,
++)
++
++
++def check_console(console_text: str) -> List[Finding]:
++    """Return one finding per warning kind, with up to three example lines."""
++    if not console_text:
++        return []
++    hits: Dict[str, List[str]] = {}
++    for raw in console_text.splitlines():
++        line = raw.strip()
++        if not line or _BENIGN.search(line):
++            continue
++        low = line.lower()
++        for code, pattern, *_ in _PATTERNS:
++            if re.search(pattern, low):
++                hits.setdefault(code, [])
++                if line not in hits[code]:
++                    hits[code].append(line)
++                break  # first (most specific) pattern wins
++    findings: List[Finding] = []
++    for code, pattern, severity, title, suggestion in _PATTERNS:
++        lines = hits.get(code)
++        if not lines:
++            continue
++        shown = "\n".join(f"  {line}" for line in lines[:3])
++        more = f"\n  (+{len(lines) - 3} more)" if len(lines) > 3 else ""
++        findings.append(
++            Finding(
++                code=code,
++                severity=severity,
++                title=title,
++                detail=(
++                    "The run exited normally, but the console"
++                    f" contains:\n{shown}{more}"
++                ),
++                suggestion=suggestion,
++                stage="post-run",
++            )
++        )
++    return findings
+diff --git a/src/chatbot/sim_doctor/explain.py b/src/chatbot/sim_doctor/explain.py
+new file mode 100644
+index 00000000..af0ff854
+--- /dev/null
++++ b/src/chatbot/sim_doctor/explain.py
+@@ -0,0 +1,115 @@
++"""Turn a report into words: a grounded prompt for the local LLM, plus an
++offline explanation that needs no model at all.
++
++The checks are deterministic; the model only explains them. The prompt
++gives it the measured facts and tells it not to invent others, which keeps
++a 3B model (eSim's default qwen2.5:3b) on track.
++"""
++
++from __future__ import annotations
++
++import json
++import urllib.error
++import urllib.request
++from typing import Optional
++
++from .findings import ERROR, WARNING
++from .report import Report
++
++OLLAMA_URL = "http://localhost:11434"
++DEFAULT_MODEL = "qwen2.5:3b"
++MAX_NETLIST_LINES = 60
++
++SYSTEM_PROMPT = (
++    "You are the Simulation Doctor inside eSim, an open-source circuit design"
++    " tool that uses KiCad and ngspice. A student just simulated a circuit."
++    " Automatic checks found the problems listed below; they are measured"
++    " facts. Explain them in simple words: for each one say what it means for"
++    " the circuit and exactly what to change in eSim. Use only the facts"
++    " given. Do not invent component names, values or results. If one problem"
++    " is the cause of others (for example a wrong resistor value causing a"
++    " huge supply current), say so first. Be brief: one short paragraph per"
++    " problem, most serious first."
++)
++
++
++def build_prompt(report: Report) -> str:
++    """Turn a report into the prompt the language model answers."""
++    lines = ["Problems found by the Simulation Doctor:"]
++    for i, f in enumerate(report.findings, 1):
++        lines.append(f"{i}. [{f.severity.upper()} {f.code}] {f.title}")
++        lines.append(f"   Facts: {f.detail}")
++        lines.append(f"   Known fix: {f.suggestion}")
++    if report.netlist is not None:
++        body = [
++            line
++            for line in report.netlist.lines
++            if line.strip() and not line.startswith("*")
++        ]
++        lines.append("")
++        lines.append("Netlist (first lines):")
++        lines.extend(body[:MAX_NETLIST_LINES])
++    return "\n".join(lines)
++
++
++def offline_explanation(report: Report) -> str:
++    """A complete explanation built from the findings alone (no LLM)."""
++    if not report.findings:
++        extra = (" " + " ".join(report.notes)) if report.notes else ""
++        return "The Simulation Doctor found no problems." + extra
++    out = [f"Simulation Doctor: {report.summary()}.", ""]
++    for f in report.findings:
++        tag = {ERROR: "Error", WARNING: "Warning"}.get(f.severity, "Note")
++        out.append(f"{tag} ({f.code}): {f.title}")
++        out.append(f"  {f.detail}")
++        out.append(f"  What to do: {f.suggestion}")
++        out.append("")
++    for note in report.notes:
++        out.append(f"Note: {note}")
++    return "\n".join(out).rstrip()
++
++
++def ask_ollama(
++    report: Report,
++    model: str = DEFAULT_MODEL,
++    url: str = OLLAMA_URL,
++    timeout: float = 120.0,
++) -> Optional[str]:
++    """Ask the local model to explain the report. Returns None when Ollama is
++    not running or fails, so callers fall back to offline_explanation()."""
++    if not report.findings:
++        return None
++    payload = json.dumps({
++        "model": model,
++        "stream": False,
++        "messages": [
++            {"role": "system", "content": SYSTEM_PROMPT},
++            {"role": "user", "content": build_prompt(report)},
++        ],
++        "options": {"temperature": 0.2},
++    }).encode("utf-8")
++    request = urllib.request.Request(
++        f"{url}/api/chat",
++        data=payload,
++        headers={"Content-Type": "application/json"},
++    )
++    try:
++        with urllib.request.urlopen(request, timeout=timeout) as response:
++            body = json.loads(response.read().decode("utf-8"))
++    except (urllib.error.URLError, OSError, ValueError):
++        return None
++    text = (body.get("message") or {}).get("content", "").strip()
++    return text or None
++
++
++def explain(
++    report: Report, use_llm: bool = True, model: str = DEFAULT_MODEL
++) -> str:
++    """Explain a report, by the local model if possible, else
++    without it.
++    """
++    if use_llm:
++        answer = ask_ollama(report, model=model)
++        if answer:
++            return answer
++    return offline_explanation(report)
+diff --git a/src/chatbot/sim_doctor/findings.py b/src/chatbot/sim_doctor/findings.py
+new file mode 100644
+index 00000000..ef8c01a9
+--- /dev/null
++++ b/src/chatbot/sim_doctor/findings.py
+@@ -0,0 +1,64 @@
++"""The result type every check returns."""
++
++from __future__ import annotations
++
++from dataclasses import asdict, dataclass, field
++from typing import Dict, List, Optional
++
++ERROR = "error"  # the results are wrong or the run cannot work
++WARNING = "warning"  # the results are very likely not what the user wanted
++INFO = "info"  # worth a look; may be intended
++
++_RANK = {ERROR: 0, WARNING: 1, INFO: 2}
++
++
++@dataclass
++class Finding:
++    """One problem found by a check, with facts and a suggestion."""
++
++    code: str  # stable id, e.g. "SD-H01"
++    severity: str
++    title: str  # one line, shown in the chat panel
++    detail: str  # the facts: which node / element / numbers
++    suggestion: str  # what to do about it, in plain words
++    stage: str  # "pre-run" or "post-run"
++    nodes: List[str] = field(default_factory=list)
++    elements: List[str] = field(default_factory=list)
++    fix_id: Optional[str] = None  # set when sim_doctor.fixes can apply it
++
++    def to_dict(self) -> Dict:
++        """Return the finding as a plain dictionary."""
++        return asdict(self)
++
++
++def sort_findings(findings: List[Finding]) -> List[Finding]:
++    """Order findings by severity, then stage, then code."""
++    return sorted(
++        findings, key=lambda f: (_RANK.get(f.severity, 9), f.stage, f.code)
++    )
++
++
++def fmt(value: float, unit: str = "") -> str:
++    """Engineering notation: 0.00047 -> '470u', 1500 -> '1.5k'."""
++    if value != value:  # NaN
++        return "NaN"
++    if value in (float("inf"), float("-inf")):
++        return "Inf" if value > 0 else "-Inf"
++    if value == 0:
++        return f"0{unit}"
++    for scale, prefix in (
++        (1e12, "T"),
++        (1e9, "G"),
++        (1e6, "M"),
++        (1e3, "k"),
++        (1, ""),
++        (1e-3, "m"),
++        (1e-6, "u"),
++        (1e-9, "n"),
++        (1e-12, "p"),
++        (1e-15, "f"),
++    ):
++        if abs(value) >= scale:
++            text = f"{value / scale:.3g}"
++            return f"{text}{prefix}{unit}"
++    return f"{value:.3g}{unit}"
+diff --git a/src/chatbot/sim_doctor/fixes.py b/src/chatbot/sim_doctor/fixes.py
+new file mode 100644
+index 00000000..924c5b00
+--- /dev/null
++++ b/src/chatbot/sim_doctor/fixes.py
+@@ -0,0 +1,186 @@
++"""Safe, reviewable fixes. They never touch the user's netlist: the fixed
++netlist is written next to it as ``<name>.doctor.cir.out`` together with a
++unified diff, and the user decides whether to use it.
++
++Only mechanical fixes are offered, ones that cannot make a correct circuit
++worse: re-timing a transient analysis, adding a 1 GOhm leak resistor to a
++node with no DC path, and adding 'ac 1' to the input source.
++"""
++
++from __future__ import annotations
++
++import difflib
++import os
++import re
++from dataclasses import dataclass
++from typing import List, Optional
++
++from .findings import Finding, fmt
++from .lint import source_periods
++from .netlist import Netlist, parse_netlist, parse_value
++
++LEAK_OHMS = "1G"
++
++
++@dataclass
++class FixResult:
++    """The fixed netlist, its diff and the changes made."""
++
++    applied: List[str]  # one line per change, for the user
++    text: str  # the fixed netlist
++    diff: str
++    path: Optional[str] = None  # where it was written, if written
++
++
++def _spice(value: float) -> str:
++    """fmt() output as a SPICE number: 'M' (mega) must be written 'meg'."""
++    return fmt(value).replace("M", "meg")
++
++
++def _retime(net: Netlist, lines: List[str], applied: List[str]) -> None:
++    """Rewrite only TSTEP and TSTOP of the first .tran; TSTART, TMAX and
++    UIC stay as the user wrote them. A stop time is only ever lengthened."""
++    for analysis in net.analyses:
++        if analysis.kind != "tran":
++            continue
++        index = analysis.line_no - 1
++        old_step = parse_value(analysis.args[0]) if analysis.args else None
++        old_stop = (
++            parse_value(analysis.args[1]) if len(analysis.args) > 1 else None
++        )
++        valid = old_step and old_stop and 0 < old_step <= old_stop
++        periods = source_periods(
++            net, stop=old_stop if old_stop and old_stop > 0 else None
++        )
++        sines = [p for e, p in periods if e.waveform.kind == "sin"]
++        if periods:
++            stop = 5 * max(p for _, p in periods)
++            if old_stop and old_stop > stop:
++                stop = old_stop  # keep a deliberately long run
++        else:
++            stop = old_stop if old_stop and old_stop > 0 else 1e-3
++        step = min(sines) / 50 if sines else stop / 500
++        if valid and old_step < step:
++            step = old_step  # never coarser than the user's
++        line = lines[index]
++        indent = line[: len(line) - len(line.lstrip())]
++        tokens = line.split()
++        rest = tokens[3:] if len(tokens) > 3 else []
++        new = " ".join(
++            [f"{indent}{tokens[0]}", _spice(step), _spice(stop)] + rest
++        )
++        applied.append(
++            f"line {analysis.line_no}: '{line.strip()}' -> '{new.strip()}' "
++            "(step = fastest sine period/50, stop = 5 x slowest period; "
++            "other settings kept)"
++        )
++        lines[index] = new
++        return
++
++
++def _leak(finding: Finding, applied: List[str]) -> List[str]:
++    node = finding.nodes[0]
++    name = f"Rdoctor_{node}".replace("-", "_").replace("/", "_")
++    card = f"{name} {node} 0 {LEAK_OHMS}"
++    applied.append(f"added '{card}' so node {node} has a DC path to ground")
++    return [card]
++
++
++def _ac(net: Netlist, lines: List[str], applied: List[str]) -> None:
++    sources = net.sources("V")
++    varying = [s for s in sources if s.waveform and s.waveform.kind != "dc"]
++    chosen = (varying or sources or [None])[0]
++    if chosen is None:
++        return
++    index = chosen.line_no - 1
++    # Right after "name node node", which eSim always writes on the first
++    # physical line: never inside a trailing comment or a '+' continuation.
++    match = re.match(r"^(\s*\S+\s+\S+\s+\S+)", lines[index])
++    if not match:
++        return
++    lines[index] = match.group(1) + " ac 1" + lines[index][match.end():]
++    applied.append(f"line {chosen.line_no}: added 'ac 1' to {chosen.name}")
++
++
++def _top_level_insert_point(lines: List[str]) -> int:
++    """Index before the first top-level analysis card, .control block or
++    .end, skipping .subckt bodies (".ends" is not ".end")."""
++    depth = 0
++    for i, line in enumerate(lines):
++        low = line.strip().lower()
++        word = low.split()[0] if low.split() else ""
++        if word == ".subckt":
++            depth += 1
++        elif word == ".ends":
++            depth = max(0, depth - 1)
++        elif depth == 0 and (
++            word in (
++                ".tran",
++                ".ac",
++                ".dc",
++                ".op",
++                ".noise",
++                ".control",
++                ".end",
++            )
++            or low.startswith("* control statements")
++        ):
++            return i
++    return len(lines)
++
++
++def apply_fixes(
++    net: Netlist, findings: List[Finding], write: bool = False
++) -> Optional[FixResult]:
++    """Apply the safe fixes for the given findings.
++
++    The result is written to <name>.doctor.cir.out when write is
++    True; the original netlist is never changed. Returns None when
++    no finding has a fix.
++    """
++    fixable = [f for f in findings if f.fix_id]
++    if not fixable:
++        return None
++    lines = list(net.lines)
++    applied: List[str] = []
++    new_cards: List[str] = []
++    done = set()
++    for finding in fixable:
++        if finding.fix_id == "retime_transient" and "retime" not in done:
++            _retime(net, lines, applied)
++            done.add("retime")
++        elif finding.fix_id == "add_leak_resistor" and finding.nodes:
++            new_cards.extend(_leak(finding, applied))
++        elif finding.fix_id == "add_ac_magnitude" and "ac" not in done:
++            _ac(net, lines, applied)
++            done.add("ac")
++    if new_cards:
++        # Insert before the analysis/control section so the card is top level.
++        at = _top_level_insert_point(lines)
++        lines[at:at] = ["* Added by eSim Simulation Doctor"] + new_cards
++    if not applied:
++        return None
++    text = "\n".join(lines) + "\n"
++    original = net.path or "netlist"
++    diff = "".join(
++        difflib.unified_diff(
++            [line + "\n" for line in net.lines],
++            text.splitlines(keepends=True),
++            fromfile=os.path.basename(original),
++            tofile="doctor (suggested)",
++        )
++    )
++    result = FixResult(applied=applied, text=text, diff=diff)
++    if write and net.path:
++        base = (
++            net.path[: -len(".cir.out")]
++            if net.path.endswith(".cir.out")
++            else os.path.splitext(net.path)[0]
++        )
++        out = base + ".doctor.cir.out"
++        with open(out, "w", encoding="utf-8", newline="\n") as handle:
++            handle.write(text)
++        result.path = out
++    # Sanity: the fixed text must still parse.
++    parse_netlist(text)
++    return result
+diff --git a/src/chatbot/sim_doctor/health.py b/src/chatbot/sim_doctor/health.py
+new file mode 100644
+index 00000000..cd3fc216
+--- /dev/null
++++ b/src/chatbot/sim_doctor/health.py
+@@ -0,0 +1,555 @@
++"""Post-run checks on the waveforms of a run ngspice reported as successful.
++
++eSim's AI Assistant explains failed runs. These checks catch the silent
++failures: the run exits with code 0, the plot window opens, and the curves
++are wrong. Each check uses the netlist to know what the user cares about
++(the nodes in `plot v(...)` lines) and what the circuit should do (source
++values, periods), instead of guessing from node names.
++"""
++
++from __future__ import annotations
++
++import math
++from typing import Dict, List, Optional, Sequence
++
++from .findings import ERROR, INFO, WARNING, Finding, fmt
++from .lint import POINTS_PER_PERIOD, source_periods
++from .netlist import Netlist, is_ground
++from .rawfile import Plot
++
++FLAT_REL = 1e-3  # peak-to-peak below 0.1 % of the level: flat
++ZERO_ABS = 1e-9  # volts
++CLIP_DISTORTION = 0.05  # RMS deviation from a pure sine, relative to its RMS
++CLIP_SHORT = 0.05  # a peak this far (relative to amplitude) below the fit
++HUGE_FACTOR = 100  # node voltage this many times the largest source
++SUPPLY_CURRENT = 1.0  # amperes drawn from a DC source
++
++
++def _v(node: str) -> str:
++    return f"v({node.lower()})"
++
++
++def _finite(values: Optional[Sequence[float]]) -> List[float]:
++    """NaN/Inf samples are reported by SD-H01; the other checks skip them."""
++    return [v for v in (values or []) if math.isfinite(v)]
++
++
++def _stats(values: Sequence[float]) -> Dict[str, float]:
++    lo, hi = min(values), max(values)
++    return {
++        "min": lo,
++        "max": hi,
++        "pp": hi - lo,
++        "level": max(abs(lo), abs(hi)),
++    }
++
++
++def _internal(vec: str) -> bool:
++    """v(x1.17): a node inside a subcircuit model, not the user's circuit."""
++    return "." in vec
++
++
++def _driven(net: Optional[Netlist]) -> set:
++    """Vectors whose value is set directly by the user, not by the circuit:
++    nodes tied to ground through a voltage source, and nodes on XSPICE
++    (digital/bridge) parts, where a constant logic level is normal."""
++    out = set()
++    if not net:
++        return out
++    for s in net.sources("V"):
++        if len(s.nodes) >= 2:
++            if is_ground(s.nodes[1]):
++                out.add(_v(s.nodes[0]))
++            if is_ground(s.nodes[0]):
++                out.add(_v(s.nodes[1]))
++    for e in net.elements:
++        if e.kind == "A":
++            out.update(_v(n) for n in e.nodes)
++    return out
++
++
++def _targets(net: Optional[Netlist], plot: Plot) -> List[str]:
++    """Vectors the user looks at: plotted nodes, else every node voltage that
++    is not pinned directly by a source to ground."""
++    available = set(plot.voltage_vectors())
++    driven = _driven(net)
++    if net and net.plot_nodes:
++        wanted = [_v(n) for n in net.plot_nodes if _v(n) in available]
++        if wanted:
++            return [v for v in wanted if v not in driven]
++    return [
++        v
++        for v in plot.voltage_vectors()
++        if v not in driven and not _internal(v)
++    ]
++
++
++def _varying_inputs(net: Optional[Netlist], plot: Plot) -> List[str]:
++    if not net:
++        return []
++    names = []
++    for s in net.sources():
++        w = s.waveform
++        if not w:
++            continue
++        if plot.kind == "tran" and w.kind in ("sin", "pulse", "pwl", "exp"):
++            lo, hi = w.amplitude_range
++            if hi - lo > 0:
++                names.append(s.name)
++        elif plot.kind == "ac" and w.ac_mag:
++            names.append(s.name)
++    return names
++
++
++def check_non_finite(plot: Plot) -> List[Finding]:
++    """SD-H01: NaN / Inf samples. ngspice writes them when a node is
++    undefined (no DC path) or a behavioural expression divides by zero."""
++    bad = {k: v for k, v in plot.non_finite.items() if v}
++    if not bad:
++        return []
++    listing = ", ".join(f"{k} ({n} samples)" for k, n in sorted(bad.items()))
++    return [
++        Finding(
++            code="SD-H01",
++            severity=ERROR,
++            title=f"{plot.name}: results contain NaN/Inf values",
++            detail=(
++                f"Non-finite samples in {listing}. The plot will have gaps or"
++                " be blank."
++            ),
++            suggestion=(
++                "Usually a node without a DC path to ground, a zero-valued"
++                " component, or a behavioural source dividing by zero. Check"
++                " the listed nodes."
++            ),
++            stage="post-run",
++            nodes=sorted(bad),
++        )
++    ]
++
++
++def check_dead_outputs(net: Optional[Netlist], plot: Plot) -> List[Finding]:
++    """SD-H02/H03: a plotted signal that is exactly 0, or does not move at all
++    while the input does."""
++    if plot.kind not in ("tran", "ac", "dc"):
++        return []
++    findings = []
++    inputs = _varying_inputs(net, plot)
++    for vec in _targets(net, plot):
++        values = _finite(plot.data.get(vec))
++        if len(values) < 2:
++            continue
++        s = _stats(values)
++        if s["level"] < ZERO_ABS:
++            findings.append(
++                Finding(
++                    code="SD-H02",
++                    severity=WARNING,
++                    title=f"{vec} is 0 for the whole {plot.name.lower()}",
++                    detail=(
++                        f"{vec} never leaves 0 V ({len(values)} points). The"
++                        " run succeeded, but this signal carries nothing."
++                    ),
++                    suggestion=(
++                        "Check the signal reaches this node: an open"
++                        " connection in the schematic, a source set to 0, a"
++                        " missing 'ac 1' for AC analysis, or a transistor that"
++                        " is fully off."
++                    ),
++                    stage="post-run",
++                    nodes=[vec],
++                )
++            )
++        elif (
++            inputs and plot.kind == "tran" and s["pp"] <= FLAT_REL * s["level"]
++        ):
++            findings.append(
++                Finding(
++                    code="SD-H03",
++                    severity=WARNING,
++                    title=(
++                        f"{vec} stays at {fmt(s['max'], 'V')} although the"
++                        " input changes"
++                    ),
++                    detail=(
++                        f"{', '.join(inputs)}"
++                        f" {'vary' if len(inputs) > 1 else 'varies'} during"
++                        f" the {plot.name.lower()}, but {vec} moves only"
++                        f" {fmt(s['pp'], 'V')}. Expected for a regulator"
++                        " output; for an amplifier or filter it means the"
++                        " signal is not getting through (stage saturated or"
++                        " cut off, or a broken path)."
++                    ),
++                    suggestion=(
++                        "Check the DC operating point (bias) of the stage and"
++                        " that the input is connected."
++                    ),
++                    stage="post-run",
++                    nodes=[vec],
++                )
++            )
++    return findings
++
++
++def _rails(net: Optional[Netlist]) -> List[float]:
++    if not net:
++        return []
++    return [
++        s.waveform.dc
++        for s in net.sources("V")
++        if s.waveform and s.waveform.kind == "dc" and s.waveform.dc
++    ]
++
++
++def _resample(
++    time: Sequence[float],
++    values: Sequence[float],
++    start: float,
++    step: float,
++    count: int,
++) -> List[float]:
++    """Linear interpolation at start + i*step; ngspice's time points are not
++    evenly spaced, so they cannot be used as samples directly."""
++    out, j = [], 0
++    for i in range(count):
++        t = start + i * step
++        while j < len(time) - 2 and time[j + 1] < t:
++            j += 1
++        t0, t1 = time[j], time[j + 1]
++        x0, x1 = values[j], values[j + 1]
++        out.append(x0 if t1 == t0 else x0 + (x1 - x0) * (t - t0) / (t1 - t0))
++    return out
++
++
++def sine_fit(
++    time: Sequence[float],
++    values: Sequence[float],
++    period: float,
++    per_cycle: int = 64,
++) -> Optional[Dict[str, float]]:
++    """Fit offset + one sine at the input frequency to the settled part of
++    the run (the whole periods in its second half, after start-up).
++
++    Returns the fit amplitude, the distortion (RMS of what the sine cannot
++    explain, relative to the sine's RMS) and how far the real peaks fall
++    short of the fitted ones at the top and bottom, relative to amplitude.
++    """
++    if len(time) < 4:
++        return None
++    end = time[-1]
++    cycles = int((end - (time[0] + end) / 2) / period)
++    if cycles < 1:
++        return None
++    start = end - cycles * period
++    n = cycles * per_cycle
++    x = _resample(time, values, start, period / per_cycle, n)
++    w = 2 * math.pi / per_cycle
++    offset = sum(x) / n
++    a = 2 / n * sum(v * math.cos(w * i) for i, v in enumerate(x))
++    b = 2 / n * sum(v * math.sin(w * i) for i, v in enumerate(x))
++    amp = math.hypot(a, b)
++    if amp <= 0:
++        return None
++    fit = [
++        offset + a * math.cos(w * i) + b * math.sin(w * i) for i in range(n)
++    ]
++    resid = math.sqrt(sum((v - f) ** 2 for v, f in zip(x, fit)) / n)
++    return {
++        "amp": amp,
++        "offset": offset,
++        "distortion": resid / (amp / math.sqrt(2)),
++        "top_short": (offset + amp - max(x)) / amp,
++        "bottom_short": (min(x) - (offset - amp)) / amp,
++        "max": max(x),
++        "min": min(x),
++    }
++
++
++def check_clipping(net: Optional[Netlist], plot: Plot) -> List[Finding]:
++    """SD-H04: an output whose shape is no longer a sine although the only
++    input is one: the stage is clipping or saturating.
++
++    Method: fit a sine at the input frequency to the settled output. A linear
++    circuit (filter, amplifier within its range) is explained almost
++    perfectly; clipping leaves a large remainder, and the side whose peaks
++    fall short of the fit is the side that is flattened.
++    """
++    if plot.kind != "tran" or not net:
++        return []
++    sines = [
++        s
++        for s in net.sources()
++        if s.waveform
++        and s.waveform.kind == "sin"
++        and s.waveform.period
++        and len(s.waveform.params) >= 2
++        and s.waveform.params[1]
++    ]
++    if len({round(s.waveform.period, 15) for s in sines}) != 1:
++        return (
++            []
++        )  # no sine input, or several tones: a pure-sine fit does not apply
++    if any(
++        s.waveform and s.waveform.kind in ("pulse", "pwl", "exp")
++        for s in net.sources()
++    ):
++        return []
++    if any(e.kind == "D" for e in net.elements):
++        return (
++            []
++        )  # rectifiers, clippers, limiters: a flattened output is the design
++    period = sines[0].waveform.period
++    time = plot.scale
++    if (
++        len(time) < 2
++        or len(time) * period / max(time[-1] - time[0], 1e-30)
++        < POINTS_PER_PERIOD
++    ):
++        return []  # under-sampled: SD-H07 reports that; a fit would be noise
++    rails = _rails(net)
++    findings = []
++    for vec in _targets(net, plot):
++        values = plot.data.get(vec) or []
++        if len(values) != len(time) or plot.non_finite.get(vec):
++            continue
++        fit = sine_fit(time, values, period)
++        if not fit or fit["amp"] < 1e-6 or fit["distortion"] < CLIP_DISTORTION:
++            continue
++        sides = [
++            (side, fit[key], fit[short])
++            for side, key, short in (
++                ("top", "max", "top_short"),
++                ("bottom", "min", "bottom_short"),
++            )
++            if fit[short] >= CLIP_SHORT
++        ]
++        where = " and ".join(
++            f"{side} at {fmt(level, 'V')}" for side, level, _ in sides
++        )
++        near = [
++            r
++            for r in rails
++            for _, level, _ in sides
++            if abs(abs(level) - abs(r)) < 0.1 * abs(r)
++        ]
++        rail_note = (
++            f" The {fmt(near[0], 'V')} supply rail is the limit."
++            if near
++            else ""
++        )
++        findings.append(
++            Finding(
++                code="SD-H04",
++                severity=WARNING,
++                title=(
++                    f"{vec} is distorted ({fit['distortion']:.0%})"
++                    + (f": flattened at the {where}" if sides else "")
++                ),
++                detail=(
++                    f"The only input is a {fmt(1 / period, 'Hz')} sine, but in"
++                    f" the settled part of the run {vec} differs from a sine"
++                    f" by {fit['distortion']:.0%} (RMS). A linear stage stays"
++                    f" below {CLIP_DISTORTION:.0%}."
++                    + (
++                        f" Its peaks are cut short at the {where}: an"
++                        " amplifying stage is saturating or cutting off."
++                        if sides
++                        else ""
++                    )
++                    + rail_note
++                ),
++                suggestion=(
++                    "Reduce the input amplitude or the gain, or move the bias"
++                    " point to the middle of the supply so the output can"
++                    " swing both ways."
++                ),
++                stage="post-run",
++                nodes=[vec],
++            )
++        )
++    return findings
++
++
++def check_magnitudes(net: Optional[Netlist], plot: Plot) -> List[Finding]:
++    """SD-H05: node voltages far beyond every source in the circuit, which
++    real circuits without transformers/boost stages cannot produce."""
++    if not net or plot.kind not in ("tran", "dc", "op"):
++        return []
++    biggest = 0.0
++    for s in net.sources("V"):
++        if s.waveform:
++            lo, hi = s.waveform.amplitude_range
++            biggest = max(biggest, abs(lo), abs(hi))
++    if any(e.kind in "LK" for e in net.elements) or biggest <= 0:
++        return []  # inductive kick and transformers can legitimately do this
++    limit = HUGE_FACTOR * biggest
++    over = []
++    for vec in plot.voltage_vectors():
++        values = plot.data.get(vec) or []
++        if _internal(vec):
++            continue  # ideal elements inside vendor models may do this
++        values = _finite(values)
++        if values and max(abs(v) for v in values) > limit:
++            over.append((vec, max(values, key=abs)))
++    if not over:
++        return []
++    listing = ", ".join(f"{v} reaches {fmt(x, 'V')}" for v, x in over[:5])
++    sweep = plot.kind == "dc"
++    return [
++        Finding(
++            # A DC sweep may deliberately drive a part through regions it
++            # cannot conduct in (e.g. a current source reversing a
++            # junction): a note only.
++            code="SD-H05",
++            severity=INFO if sweep else WARNING,
++            title="Node voltages far larger than any source"
++            + (" during the DC sweep" if sweep else ""),
++            detail=(
++                f"{listing}; the largest source is {fmt(biggest, 'V')}. This"
++                " usually means a node is held only by a current source or a"
++                " capacitor, or an ideal element is missing its load."
++                + (
++                    " In a sweep it often means a current source is pushing"
++                    " current the circuit cannot carry at those sweep values"
++                    " (check the source direction and sweep range)."
++                    if sweep
++                    else ""
++                )
++            ),
++            suggestion=(
++                "Check the listed nodes have a sensible load and DC path to"
++                " ground."
++            ),
++            stage="post-run",
++            nodes=[v for v, _ in over],
++        )
++    ]
++
++
++def check_supply_current(net: Optional[Netlist], plot: Plot) -> List[Finding]:
++    """SD-H06: a DC source delivering amperes: usually a short circuit or a
++    resistor value off by 1000 (10 instead of 10k)."""
++    if not net or plot.kind not in ("tran", "dc", "op"):
++        return []
++    findings = []
++    for s in net.sources("V"):
++        if not s.waveform or s.waveform.kind != "dc" or not s.waveform.dc:
++            continue
++        vec = f"i({s.key})"
++        values = _finite(plot.data.get(vec))
++        if not values:
++            continue
++        peak = max(abs(v) for v in values)
++        if peak >= SUPPLY_CURRENT:
++            power = peak * abs(s.waveform.dc)
++            findings.append(
++                Finding(
++                    code="SD-H06",
++                    severity=WARNING,
++                    title=(
++                        f"{s.name} supplies {fmt(peak, 'A')}"
++                        f" ({fmt(power, 'W')})"
++                    ),
++                    detail=(
++                        f"The {fmt(s.waveform.dc, 'V')} source {s.name}"
++                        f" delivers up to {fmt(peak, 'A')}. Small-signal"
++                        " circuits draw milliamps."
++                    ),
++                    suggestion=(
++                        "Look for a short to ground, a resistor value missing"
++                        " its 'k' or 'meg', or a transistor driven fully on"
++                        " with no current limit."
++                    ),
++                    stage="post-run",
++                    elements=[s.name],
++                )
++            )
++    return findings
++
++
++def check_sampling(net: Optional[Netlist], plot: Plot) -> List[Finding]:
++    """SD-H07: the transient result has too few points per cycle of the
++    fastest input (the pre-run check sees the requested step; this one sees
++    what ngspice actually stored)."""
++    if not net or plot.kind != "tran":
++        return []
++    periods = source_periods(net, kinds=("sin",))
++    time = plot.scale
++    if not periods or len(time) < 2:
++        return []
++    element, period = min(periods, key=lambda p: p[1])
++    duration = time[-1] - time[0]
++    if duration <= 0:
++        return []
++    per_cycle = len(time) * period / duration
++    if per_cycle >= POINTS_PER_PERIOD:
++        return []
++    return [
++        Finding(
++            code="SD-H07",
++            severity=WARNING,
++            title=(
++                f"Only {per_cycle:.1f} stored points per cycle of"
++                f" {element.name} ({fmt(1 / period, 'Hz')})"
++            ),
++            detail=(
++                f"The run stored {len(time)} points over {fmt(duration, 's')}."
++                " Curves of this signal will look jagged and peaks will be"
++                " wrong."
++            ),
++            suggestion=(
++                f"Reduce the transient step to {fmt(period / 50, 's')} or"
++                " less."
++            ),
++            stage="post-run",
++            elements=[element.name],
++            fix_id="retime_transient",
++        )
++    ]
++
++
++def check_truncated(plot: Plot) -> List[Finding]:
++    """Report a result file that ngspice did not finish writing."""
++    if not plot.notes:
++        return []
++    return [
++        Finding(
++            code="SD-H08",
++            severity=INFO,
++            title=f"{plot.name}: result file incomplete",
++            detail="; ".join(plot.notes),
++            suggestion=(
++                "The run may have been interrupted; run the simulation again."
++            ),
++            stage="post-run",
++        )
++    ]
++
++
++def check_plots(net: Optional[Netlist], plots: List[Plot]) -> List[Finding]:
++    """Run every post-run check on the plots of one simulation."""
++    findings: List[Finding] = []
++    for plot in plots:
++        for check in (check_non_finite, check_truncated):
++            findings.extend(check(plot))
++        for check in (
++            check_dead_outputs,
++            check_clipping,
++            check_magnitudes,
++            check_supply_current,
++            check_sampling,
++        ):
++            try:
++                findings.extend(check(net, plot))
++            except Exception as exc:  # never let one check hide the others
++                findings.append(
++                    Finding(
++                        code="SD-X00",
++                        severity=INFO,
++                        title=f"{check.__name__} could not run",
++                        detail=repr(exc),
++                        suggestion="Please report this case.",
++                        stage="post-run",
++                    )
++                )
++    return findings
+diff --git a/src/chatbot/sim_doctor/lint.py b/src/chatbot/sim_doctor/lint.py
+new file mode 100644
+index 00000000..1041ad2b
+--- /dev/null
++++ b/src/chatbot/sim_doctor/lint.py
+@@ -0,0 +1,629 @@
++"""Pre-run checks: problems visible in the netlist before ngspice runs.
++
++Only checks that no other eSim chatbot work already performs are here.
++Missing ground, missing .include files, missing models/subcircuits and a
++missing analysis card are handled by netlist_analysis.py in PR #586, so
++they are deliberately left out.
++"""
++
++from __future__ import annotations
++
++from collections import defaultdict, deque
++from typing import Dict, List, Optional, Tuple
++
++from .findings import ERROR, INFO, WARNING, Finding, fmt
++from .netlist import Element, Netlist, is_ground, parse_value, value_suffix
++
++GROUND = "0"
++POINTS_PER_PERIOD = 20  # below this a periodic waveform looks distorted
++
++
++def _norm(node: str) -> str:
++    return GROUND if is_ground(node) else node.lower()
++
++
++class _DSU:
++    def __init__(self) -> None:
++        self.parent: Dict[str, str] = {}
++
++    def find(self, x: str) -> str:
++        """Return the representative node of the group holding x."""
++        self.parent.setdefault(x, x)
++        while self.parent[x] != x:
++            self.parent[x] = self.parent[self.parent[x]]
++            x = self.parent[x]
++        return x
++
++    def union(self, a: str, b: str) -> bool:
++        """Join a and b; False if they were already joined (a loop)."""
++        ra, rb = self.find(a), self.find(b)
++        if ra == rb:
++            return False
++        self.parent[ra] = rb
++        return True
++
++
++def _dc_edges(element: Element) -> List[Tuple[str, str]]:
++    """Node pairs this element connects at DC (conducts a DC current)."""
++    n = [_norm(x) for x in element.nodes]
++    k = element.kind
++    if k in "RLVDBSWT" and len(n) >= 2:
++        return [(n[0], n[i]) for i in range(1, len(n))]
++    if k == "Q" and len(n) >= 3:  # junctions connect c-b-e
++        return [(n[0], n[i]) for i in range(1, len(n))]
++    if k == "J" and len(n) >= 3:  # gate is a junction diode
++        return [(n[0], n[1]), (n[0], n[2])]
++    if k == "M" and len(n) >= 4:  # gate is insulated: d-s-b only
++        return [(n[0], n[2]), (n[0], n[3])]
++    if k in "EH" and len(n) >= 2:  # controlled voltage source output
++        return [(n[0], n[1])]
++    if k == "X" and len(n) >= 2:  # unknown inside: assume connected
++        return [(n[0], n[i]) for i in range(1, len(n))]
++    if k == "A":  # XSPICE: bridges/digital, assume ok
++        return [(x, GROUND) for x in n]
++    return []  # C, I, G, F: no DC conduction
++
++
++def _is_voltage_type(element: Element) -> bool:
++    if element.kind in "VEHL":
++        return True
++    if element.kind == "B":
++        return "v=" in element.line.lower().replace(" ", "")
++    return False
++
++
++# --------------------------------------------------------------------------
++# individual checks
++
++
++def check_dc_path(net: Netlist) -> List[Finding]:
++    """SD-L01: every node needs a DC path to ground, or ngspice cannot solve
++    the operating point (it reports 'singular matrix' or quietly adds gmin
++    and returns a meaningless voltage)."""
++    dsu = _DSU()
++    dsu.find(GROUND)
++    touching: Dict[str, List[str]] = defaultdict(list)
++    for element in net.elements:
++        for node in element.nodes:
++            node = _norm(node)
++            dsu.find(node)
++            touching[node].append(element.name)
++        for a, b in _dc_edges(element):
++            dsu.union(a, b)
++    ground_root = dsu.find(GROUND)
++    groups: Dict[str, List[str]] = defaultdict(list)
++    for node in list(dsu.parent):
++        if node != GROUND and dsu.find(node) != ground_root:
++            groups[dsu.find(node)].append(node)
++    findings = []
++    for nodes in groups.values():
++        nodes.sort()
++        parts = sorted({name for node in nodes for name in touching[node]})
++        only = ", ".join(nodes)
++        findings.append(
++            Finding(
++                code="SD-L01",
++                severity=ERROR,
++                title=(
++                    "No DC path to ground from"
++                    f" node{'s' if len(nodes) > 1 else ''} {only}"
++                ),
++                detail=(
++                    f"Node(s) {only} connect to the rest of the circuit only"
++                    " through capacitors, current sources or MOSFET gates"
++                    f" (elements: {', '.join(parts)}). Their DC voltage is"
++                    " undefined."
++                ),
++                suggestion=(
++                    "Add a path to ground: a bias resistor, or a very large"
++                    " resistor (e.g. 1G) from the node to ground if the node"
++                    " is meant to be AC-coupled. Check the wire in the"
++                    " schematic is really connected."
++                ),
++                stage="pre-run",
++                nodes=nodes,
++                elements=parts,
++                fix_id="add_leak_resistor",
++            )
++        )
++    return findings
++
++
++def _path(
++    adj: Dict[str, List[Tuple[str, str]]], start: str, goal: str
++) -> List[str]:
++    """Element names on a path start->goal in the forest built so far."""
++    prev: Dict[str, Tuple[str, str]] = {start: ("", "")}
++    queue = deque([start])
++    while queue:
++        node = queue.popleft()
++        if node == goal:
++            break
++        for nxt, name in adj[node]:
++            if nxt not in prev:
++                prev[nxt] = (node, name)
++                queue.append(nxt)
++    names = []
++    node = goal
++    while node in prev and prev[node][0]:
++        node, name = prev[node]
++        names.append(name)
++    return names
++
++
++def check_voltage_loops(net: Netlist) -> List[Finding]:
++    """SD-L02: a loop made only of voltage sources and inductors has no
++    unique solution (Kirchhoff's voltage law fixes the sum of ideal
++    voltages). Covers loops of any length, not just two sources in parallel."""
++    dsu = _DSU()
++    adj: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
++    findings = []
++    # With `.tran ... uic` ngspice skips the DC operating point, so a source
++    # across an inductor (e.g. a transformer primary) is legitimate.
++    skip_inductors = uses_uic(net)
++    for element in net.elements:
++        if not _is_voltage_type(element) or len(element.nodes) < 2:
++            continue
++        if skip_inductors and element.kind == "L":
++            continue
++        a, b = _norm(element.nodes[0]), _norm(element.nodes[1])
++        if not dsu.union(a, b):
++            loop = (
++                [element.name] + list(reversed(_path(adj, a, b)))
++                if a != b
++                else [element.name]
++            )
++            has_source = any(n[0].upper() in "VEHB" for n in loop)
++            if has_source:
++                kinds = (
++                    "voltage sources and inductors"
++                    if any(n[0].upper() == "L" for n in loop)
++                    else "voltage sources"
++                )
++                findings.append(
++                    Finding(
++                        code="SD-L02",
++                        severity=ERROR,
++                        title="Loop of " + kinds + ": " + " -> ".join(loop),
++                        detail=(
++                            f"{', '.join(loop)} form a closed loop with no"
++                            " resistance. Ideal voltage sources (and"
++                            " inductors, which are shorts at DC) in a loop"
++                            " either contradict each other or allow any"
++                            " current."
++                            if a != b
++                            else (
++                                f"{element.name} has both terminals on the"
++                                " same node."
++                            )
++                        ),
++                        suggestion=(
++                            "Add a small series resistance (e.g. 1m) in the"
++                            " loop, or remove the duplicate source."
++                        ),
++                        stage="pre-run",
++                        elements=loop,
++                    )
++                )
++        adj[a].append((b, element.name))
++        adj[b].append((a, element.name))
++    return findings
++
++
++def check_duplicate_names(net: Netlist) -> List[Finding]:
++    """SD-L03: two components with the same reference, e.g. after copying
++    part of a schematic without re-annotating."""
++    count: Dict[str, List[Element]] = defaultdict(list)
++    for element in net.elements:
++        count[element.key].append(element)
++    findings = []
++    for key, items in count.items():
++        if len(items) < 2:
++            continue
++        lines = ", ".join(str(e.line_no) for e in items)
++        findings.append(
++            Finding(
++                code="SD-L03",
++                severity=ERROR,
++                title=(
++                    f"Component name {items[0].name} is used {len(items)}"
++                    " times"
++                ),
++                detail=(
++                    f"{items[0].name} appears on netlist lines {lines}."
++                    " ngspice needs unique names; one of the parts may be"
++                    " ignored or the run aborts."
++                ),
++                suggestion=(
++                    "Re-annotate the schematic in KiCad (Tools > Annotate"
++                    " Schematic) and convert the netlist again."
++                ),
++                stage="pre-run",
++                elements=[e.name for e in items],
++            )
++        )
++    return findings
++
++
++def _tran_args(net: Netlist) -> Optional[Tuple[float, float, object]]:
++    for analysis in net.analyses:
++        if analysis.kind == "tran" and len(analysis.args) >= 2:
++            step = parse_value(analysis.args[0])
++            stop = parse_value(analysis.args[1])
++            if step is not None and stop is not None:
++                return step, stop, analysis
++    return None
++
++
++def uses_uic(net: Netlist) -> bool:
++    """Return True if a .tran analysis skips the operating point
++    (uic).
++    """
++    return any(
++        a.kind == "tran" and any(t.lower() == "uic" for t in a.args)
++        for a in net.analyses
++    )
++
++
++def max_internal_step(analysis, step: float, stop: float) -> float:
++    """The largest time step ngspice will take: TMAX if given, else the
++    smaller of TSTEP and (TSTOP - TSTART) / 50 (ngspice manual, .tran)."""
++    args = [a for a in analysis.args if a.lower() != "uic"]
++    start = parse_value(args[2]) if len(args) > 2 else 0.0
++    tmax = parse_value(args[3]) if len(args) > 3 else None
++    if tmax and tmax > 0:
++        return min(step, tmax)
++    return min(step, (stop - (start or 0.0)) / 50)
++
++
++def source_periods(
++    net: Netlist, kinds=("sin", "pulse"), stop: Optional[float] = None
++) -> List[Tuple[Element, float]]:
++    """Periods of repeating sources. With ``stop``, a pulse whose period is
++    more than 10x the run is treated as a one-shot step, not a repeat."""
++    out = []
++    for element in net.sources():
++        w = element.waveform
++        if not (w and w.period and w.kind in kinds):
++            continue
++        if stop and w.kind == "pulse" and w.period > 10 * stop:
++            continue
++        out.append((element, w.period))
++    return out
++
++
++def check_transient_setup(net: Netlist) -> List[Finding]:
++    """SD-L04..L06: a transient analysis that cannot show the input signal.
++
++    eSim fills `.tran` from the Analysis tab. Leaving it at the default
++    gives `.tran 0e-00 0e-00 0e-00`; a stop time shorter than one period of
++    the input shows a fragment; a step longer than 1/20 of the period draws
++    a jagged or aliased waveform. ngspice runs all of these without error.
++    """
++    args = _tran_args(net)
++    if args is None:
++        return []
++    step, stop, analysis = args
++    where = f"netlist line {analysis.line_no}: {analysis.line.strip()}"
++    if stop <= 0:
++        return [
++            Finding(
++                code="SD-L04",
++                severity=ERROR,
++                title="Transient analysis is not configured (stop time is 0)",
++                detail=f"{where}. Nothing will be simulated over time.",
++                suggestion=(
++                    "Open Simulation > Analysis (or 'Convert KiCad to Ngspice'"
++                    " > Analysis) and set a step and stop time, e.g. step ="
++                    " period/50 and stop = 5 periods of the input."
++                ),
++                stage="pre-run",
++                fix_id="retime_transient",
++            )
++        ]
++    findings = []
++    if step <= 0 or step > stop:
++        findings.append(
++            Finding(
++                code="SD-L04",
++                severity=ERROR,
++                title=(
++                    f"Transient step ({fmt(step, 's')}) is not between 0 and"
++                    " the stop time"
++                ),
++                detail=f"{where}.",
++                suggestion=(
++                    "Use a step much smaller than the stop time (about"
++                    " stop/500)."
++                ),
++                stage="pre-run",
++                fix_id="retime_transient",
++            )
++        )
++        return findings
++    periods = source_periods(net, stop=stop)
++    if not periods:
++        return findings
++    slowest_el, slowest = max(periods, key=lambda p: p[1])
++    if stop < slowest:
++        findings.append(
++            Finding(
++                code="SD-L05",
++                severity=WARNING,
++                title=(
++                    f"Simulation stops at {fmt(stop, 's')}, before one full"
++                    f" cycle of {slowest_el.name} (period {fmt(slowest, 's')})"
++                ),
++                detail=(
++                    f"{where}. {slowest_el.name} repeats every"
++                    f" {fmt(slowest, 's')}, so the plot shows only"
++                    f" {stop / slowest:.0%} of one cycle."
++                ),
++                suggestion=(
++                    "Set the stop time to a few periods, e.g."
++                    f" {fmt(5 * slowest, 's')}."
++                ),
++                stage="pre-run",
++                elements=[slowest_el.name],
++                fix_id="retime_transient",
++            )
++        )
++    # Only sines: ngspice puts time points exactly on pulse edges, so pulse
++    # waveforms are drawn correctly even with a coarse step.
++    sines = source_periods(net, kinds=("sin",))
++    if not sines:
++        return findings
++    fastest_el, fastest = min(sines, key=lambda p: p[1])
++    points = fastest / max_internal_step(analysis, step, stop)
++    if points < POINTS_PER_PERIOD:
++        findings.append(
++            Finding(
++                code="SD-L06",
++                severity=WARNING,
++                title=(
++                    f"Time step {fmt(step, 's')} is too coarse for"
++                    f" {fastest_el.name} ({fmt(1 / fastest, 'Hz')}): at most"
++                    f" {points:.1f} points per cycle"
++                ),
++                detail=(
++                    f"{where}. ngspice steps at most"
++                    f" {fmt(max_internal_step(analysis, step, stop), 's')} at"
++                    f" a time. With fewer than {POINTS_PER_PERIOD} points per"
++                    " cycle the waveform is drawn as a jagged or aliased"
++                    " shape and peak values are wrong."
++                ),
++                suggestion=(
++                    f"Use a step of {fmt(fastest / 50, 's')} or smaller"
++                    " (period/50)."
++                ),
++                stage="pre-run",
++                elements=[fastest_el.name],
++                fix_id="retime_transient",
++            )
++        )
++    return findings
++
++
++def check_ac_setup(net: Netlist) -> List[Finding]:
++    """SD-L07/L08: an AC analysis whose result is guaranteed to be empty."""
++    findings = []
++    for analysis in net.analyses:
++        if analysis.kind != "ac":
++            continue
++        where = f"netlist line {analysis.line_no}: {analysis.line.strip()}"
++        sources = net.sources()
++        if sources and not any(
++            s.waveform and s.waveform.ac_mag for s in sources
++        ):
++            findings.append(
++                Finding(
++                    code="SD-L07",
++                    severity=ERROR,
++                    title=(
++                        "AC analysis requested, but no source has an AC"
++                        " magnitude"
++                    ),
++                    detail=(
++                        f"{where}. Small-signal (AC) analysis only excites"
++                        " sources that carry 'ac <magnitude>'. None do, so"
++                        " every node voltage in the AC plot is exactly 0 and"
++                        " the Bode plot is empty."
++                    ),
++                    suggestion=(
++                        "Give the input source an AC magnitude: in eSim's"
++                        " Source Details set 'AC magnitude' to 1 (netlist: 'ac"
++                        " 1')."
++                    ),
++                    stage="pre-run",
++                    elements=[s.name for s in sources],
++                    fix_id="add_ac_magnitude",
++                )
++            )
++        if len(analysis.args) >= 4:
++            start = parse_value(analysis.args[2])
++            stop = parse_value(analysis.args[3])
++            sweep = analysis.args[0].lower()
++            if (
++                start is not None
++                and stop is not None
++                and (start <= 0 and sweep in ("dec", "oct") or stop < start)
++            ):
++                findings.append(
++                    Finding(
++                        code="SD-L08",
++                        severity=ERROR,
++                        title=(
++                            f"AC sweep from {fmt(start, 'Hz')} to"
++                            f" {fmt(stop, 'Hz')} is invalid"
++                        ),
++                        detail=(
++                            f"{where}. A logarithmic sweep cannot start at 0"
++                            " Hz, and the stop frequency must be above the"
++                            " start."
++                        ),
++                        suggestion=(
++                            "Start at a small positive frequency such as 1 Hz."
++                        ),
++                        stage="pre-run",
++                    )
++                )
++    return findings
++
++
++def check_dc_sweep(net: Netlist) -> List[Finding]:
++    """SD-L09: `.dc` sweeping a source that does not exist."""
++    names = (
++        {e.key for e in net.sources()}
++        | {e.key for e in net.elements if e.kind == "R"}
++    )
++    findings = []
++    for analysis in net.analyses:
++        if analysis.kind != "dc" or not analysis.args:
++            continue
++        target = analysis.args[0].lower()
++        if target == "temp" or target in names:
++            continue
++        findings.append(
++            Finding(
++                code="SD-L09",
++                severity=ERROR,
++                title=(
++                    f"DC sweep source '{analysis.args[0]}' is not in the"
++                    " circuit"
++                ),
++                detail=(
++                    f"netlist line {analysis.line_no}:"
++                    f" {analysis.line.strip()}. Sources present:"
++                    f" {', '.join(e.name for e in net.sources()) or 'none'}."
++                ),
++                suggestion=(
++                    "In the Analysis tab choose a source that exists in the"
++                    " schematic."
++                ),
++                stage="pre-run",
++            )
++        )
++    return findings
++
++
++def check_suspicious_values(net: Netlist) -> List[Finding]:
++    """SD-L10: values that are legal SPICE but almost certainly a typo.
++
++    The classic one: SPICE suffixes are case-insensitive, so '1M' is one
++    *milli*-ohm, not one megaohm ('1meg'). A capacitor written as '10' is
++    10 farads."""
++    findings = []
++    for element in net.elements:
++        if element.kind not in "RC" or not element.value:
++            continue
++        value = parse_value(element.value)
++        if value is None:
++            continue
++        suffix = value_suffix(element.value)
++        if element.kind == "R" and suffix.lower() == "m" and value < 1:
++            findings.append(
++                Finding(
++                    code="SD-L10",
++                    severity=WARNING,
++                    title=(
++                        f"{element.name} = {element.value} means {value:g} ohm"
++                        " (milli), not megaohms"
++                    ),
++                    detail=(
++                        f"Line {element.line_no}: {element.line.strip()}. In"
++                        " SPICE 'M' and 'm' both mean milli (1e-3); mega is"
++                        " 'MEG'."
++                    ),
++                    suggestion=(
++                        f"If you meant megaohms write {element.value[:-1]}MEG."
++                    ),
++                    stage="pre-run",
++                    elements=[element.name],
++                )
++            )
++        elif element.kind == "C" and value >= 1e-3 and not suffix:
++            findings.append(
++                Finding(
++                    code="SD-L10",
++                    severity=WARNING,
++                    title=(
++                        f"{element.name} = {element.value} is"
++                        f" {fmt(value, 'F')}"
++                    ),
++                    detail=(
++                        f"Line {element.line_no}: {element.line.strip()}. A"
++                        " value without a suffix is in farads; real circuit"
++                        " capacitors are pF to mF."
++                    ),
++                    suggestion=(
++                        f"Add the unit prefix, e.g. {element.value}u or"
++                        f" {element.value}n."
++                    ),
++                    stage="pre-run",
++                    elements=[element.name],
++                )
++            )
++    return findings
++
++
++def check_plot_targets(net: Netlist) -> List[Finding]:
++    """SD-L11: a plotted node that no longer exists (renamed net label)."""
++    known = {_norm(n) for n in net.nodes()}
++    missing = [n for n in net.plot_nodes if _norm(n) not in known]
++    if not missing:
++        return []
++    return [
++        Finding(
++            code="SD-L11",
++            severity=WARNING,
++            title=(
++                f"Plotted node{'s' if len(missing) > 1 else ''} not in the"
++                " circuit: "
++            )
++            + ", ".join(missing),
++            detail=(
++                "The netlist asks to plot "
++                + ", ".join(f"v({m})" for m in missing)
++                + " but no component connects to that node, so that trace will"
++                " be missing or empty."
++            ),
++            suggestion=(
++                "Check the net label / plot probe in the schematic matches the"
++                " node name, then convert the netlist again."
++            ),
++            stage="pre-run",
++            nodes=missing,
++        )
++    ]
++
++
++CHECKS = (
++    check_dc_path,
++    check_voltage_loops,
++    check_duplicate_names,
++    check_transient_setup,
++    check_ac_setup,
++    check_dc_sweep,
++    check_suspicious_values,
++    check_plot_targets,
++)
++
++
++def lint(net: Netlist) -> List[Finding]:
++    """Run every pre-run check on a netlist."""
++    findings: List[Finding] = []
++    for check in CHECKS:
++        try:
++            findings.extend(check(net))
++        except Exception as exc:  # a broken check must not hide the others
++            findings.append(
++                Finding(
++                    code="SD-X00",
++                    severity=INFO,
++                    title=f"{check.__name__} could not run",
++                    detail=repr(exc),
++                    suggestion="Please report this netlist.",
++                    stage="pre-run",
++                )
++            )
++    return findings
+diff --git a/src/chatbot/sim_doctor/netlist.py b/src/chatbot/sim_doctor/netlist.py
+new file mode 100644
+index 00000000..179c08a7
+--- /dev/null
++++ b/src/chatbot/sim_doctor/netlist.py
+@@ -0,0 +1,429 @@
++"""Parse the top level of an eSim / ngspice netlist (``<project>.cir.out``).
++
++Only what the Simulation Doctor needs is extracted: elements with their
++nodes and values, independent-source waveforms, analysis cards, the nodes
++the user asked to plot, and ``.subckt`` bodies (skipped, not checked).
++Parsing never raises on odd input: unknown lines are kept as-is and simply
++ignored by the checks, because a lint that crashes is worse than no lint.
++"""
++
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional, Tuple
++
++GROUND_NAMES = frozenset({"0", "gnd", "gnd!"})
++
++# SPICE scale suffixes. Order matters: "meg" and "mil" before "m".
++_SUFFIXES = (
++    ("meg", 1e6),
++    ("mil", 25.4e-6),
++    ("t", 1e12),
++    ("g", 1e9),
++    ("k", 1e3),
++    ("m", 1e-3),
++    ("u", 1e-6),
++    ("µ", 1e-6),
++    ("n", 1e-9),
++    ("p", 1e-12),
++    ("f", 1e-15),
++)
++_NUMBER_RE = re.compile(
++    r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(.*)$", re.I
++)
++
++
++def parse_value(token: str) -> Optional[float]:
++    """Return the numeric value of a SPICE number such as ``4.7k`` or ``1meg``.
++
++    Trailing unit letters after the scale suffix are ignored, as ngspice
++    does (``10uF`` is 10e-6). Returns ``None`` for anything that is not a
++    number (expressions, model names, ``{param}``).
++    """
++    if token is None:
++        return None
++    match = _NUMBER_RE.match(token.strip())
++    if not match:
++        return None
++    number = float(match.group(1))
++    rest = match.group(2).lower()
++    for suffix, scale in _SUFFIXES:
++        if rest.startswith(suffix):
++            return number * scale
++    return number
++
++
++def value_suffix(token: str) -> str:
++    """The scale suffix as written (``"M"`` for ``1M``), or ``""``."""
++    match = _NUMBER_RE.match(token.strip())
++    if not match:
++        return ""
++    rest = match.group(2)
++    low = rest.lower()
++    for suffix, _ in _SUFFIXES:
++        if low.startswith(suffix):
++            return rest[: len(suffix)]
++    return ""
++
++
++def is_ground(node: str) -> bool:
++    """Return True if the node name means ground."""
++    return node.lower() in GROUND_NAMES
++
++
++@dataclass
++class Waveform:
++    """An independent source's specification."""
++
++    kind: str  # "dc", "sin", "pulse", "pwl", "exp", "other"
++    dc: Optional[float] = None  # DC value / offset
++    ac_mag: Optional[float] = None
++    params: List[float] = field(default_factory=list)
++
++    @property
++    def period(self) -> Optional[float]:
++        """Period in seconds for periodic sources, else ``None``."""
++        if self.kind == "sin" and len(self.params) >= 3 and self.params[2] > 0:
++            return 1.0 / self.params[2]
++        if (
++            self.kind == "pulse"
++            and len(self.params) >= 7
++            and self.params[6] > 0
++        ):
++            return self.params[6]
++        return None
++
++    @property
++    def amplitude_range(self) -> Tuple[float, float]:
++        """(min, max) the source can reach, for magnitude sanity checks."""
++        if self.kind == "sin" and len(self.params) >= 2:
++            off, amp = self.params[0], abs(self.params[1])
++            return off - amp, off + amp
++        if self.kind == "pulse" and len(self.params) >= 2:
++            return min(self.params[:2]), max(self.params[:2])
++        if self.kind == "pwl" and len(self.params) >= 2:
++            vals = self.params[1::2]
++            return min(vals), max(vals)
++        level = self.dc or 0.0
++        return level, level
++
++
++@dataclass
++class Element:
++    """One circuit element line of the netlist."""
++
++    name: str  # as written, e.g. "R1"
++    kind: str  # first letter, upper case
++    nodes: List[str]
++    value: Optional[str] = None  # raw value token (R/C/L) or model name
++    waveform: Optional[Waveform] = None
++    line_no: int = 0
++    line: str = ""
++
++    @property
++    def key(self) -> str:
++        """Lower-case name, for case-insensitive lookups."""
++        return self.name.lower()
++
++
++@dataclass
++class Analysis:
++    """One analysis command, such as .tran or .ac."""
++
++    kind: str  # "tran", "ac", "dc", "op", ...
++    args: List[str]
++    line_no: int
++    line: str
++
++
++@dataclass
++class Netlist:
++    """A parsed netlist: title, elements, analyses and plots."""
++
++    path: Optional[str]
++    title: str
++    elements: List[Element]
++    analyses: List[Analysis]
++    plot_nodes: List[str]  # node names from `plot v(x)` lines
++    subckt_names: List[str]
++    lines: List[str]  # physical lines, for fixes and diffs
++
++    def by_name(self) -> Dict[str, Element]:
++        """Map lower-case element names to elements."""
++        return {e.key: e for e in self.elements}
++
++    def sources(self, kinds: str = "VI") -> List[Element]:
++        """Return the elements whose kind letter is in kinds."""
++        return [e for e in self.elements if e.kind in kinds]
++
++    def nodes(self) -> List[str]:
++        """Return every node name once, in lower case."""
++        seen: Dict[str, None] = {}
++        for element in self.elements:
++            for node in element.nodes:
++                seen.setdefault(node.lower(), None)
++        return list(seen)
++
++
++# Number of node terminals per element letter. None: variable (X, A).
++_NODE_COUNT = {
++    "R": 2,
++    "C": 2,
++    "L": 2,
++    "V": 2,
++    "I": 2,
++    "D": 2,
++    "B": 2,
++    "E": 4,
++    "G": 4,
++    "F": 2,
++    "H": 2,
++    "J": 3,
++    "M": 4,
++    "Z": 3,
++    "S": 4,
++    "W": 2,
++    "T": 4,
++    "O": 4,
++    "U": 3,
++    "Y": 4,
++    "N": None,
++    "P": None,
++    "K": 0,
++    "Q": None,
++    "X": None,
++    "A": None,
++}
++
++_WAVE_RE = re.compile(
++    r"\b(sin|pulse|pwl|exp|sffm|am|trnoise|trrandom)\s*\(([^)]*)\)", re.I
++)
++
++
++def _logical_lines(text: str) -> List[Tuple[int, str]]:
++    """Join ``+`` continuation lines; return (first line number, text)."""
++    out: List[Tuple[int, str]] = []
++    for number, raw in enumerate(text.splitlines(), start=1):
++        line = raw.rstrip()
++        stripped = line.lstrip()
++        if stripped.startswith("+") and out:
++            first, joined = out[-1]
++            out[-1] = (first, joined + " " + stripped[1:].strip())
++        else:
++            out.append((number, line))
++    return out
++
++
++def _strip_inline_comment(line: str) -> str:
++    for marker in (";", "$ "):
++        index = line.find(marker)
++        if index > 0:
++            line = line[:index]
++    return line.rstrip()
++
++
++def _parse_waveform(rest: List[str], line: str) -> Waveform:
++    text = " ".join(rest)
++    low = text.lower()
++    ac_mag = None
++    ac = re.search(r"\bac\b(?:\s+([^\s()]+))?", low)
++    if ac:
++        # a bare "ac" (no number, or followed by the waveform) means
++        # magnitude 1
++        given = parse_value(ac.group(1)) if ac.group(1) else None
++        ac_mag = 1.0 if given is None else given
++    dc = None
++    dcm = re.search(r"\bdc\s+([^\s()]+)", low)
++    if dcm:
++        dc = parse_value(dcm.group(1))
++    wave = _WAVE_RE.search(text)
++    if wave:
++        kind = wave.group(1).lower()
++        params = [
++            v
++            for v in (
++                parse_value(t)
++                for t in re.split(r"[\s,]+", wave.group(2).strip())
++                if t
++            )
++            if v is not None
++        ]
++        if kind not in ("sin", "pulse", "pwl", "exp"):
++            kind = "other"
++        if dc is None and kind == "sin" and params:
++            dc = params[0]
++        return Waveform(kind=kind, dc=dc, ac_mag=ac_mag, params=params)
++    if dc is None and rest:
++        # "V1 a 0 5" -- a bare value is the DC level.
++        first = rest[0]
++        if first.lower() not in ("ac", "dc", "distof1", "distof2"):
++            dc = parse_value(first)
++    return Waveform(kind="dc", dc=dc, ac_mag=ac_mag)
++
++
++def _split_a_nodes(tokens: List[str]) -> Tuple[List[str], str]:
++    """XSPICE ``a1 [n1 n2] out model``: nodes may be bracketed vectors."""
++    nodes: List[str] = []
++    body = tokens[1:]
++    if not body:
++        return nodes, ""
++    model = body[-1]
++    for token in body[:-1]:
++        token = token.strip("[]")
++        if not token or token.startswith("%"):
++            continue
++        nodes.append(token)
++    return nodes, model
++
++
++def _parse_element(
++    tokens: List[str], line_no: int, line: str
++) -> Optional[Element]:
++    name = tokens[0]
++    kind = name[0].upper()
++    if kind == "A":
++        nodes, model = _split_a_nodes(tokens)
++        return Element(
++            name, kind, nodes, value=model, line_no=line_no, line=line
++        )
++    if kind == "X":
++        params_start = next(
++            (
++                i
++                for i, t in enumerate(tokens)
++                if "=" in t or t.lower() == "params:"
++            ),
++            len(tokens),
++        )
++        body = tokens[1:params_start]
++        if not body:
++            return None
++        return Element(
++            name, kind, body[:-1], value=body[-1], line_no=line_no, line=line
++        )
++    if kind == "Q":
++        # Q c b e [substrate] model: 3 nodes unless the 4th token is not a
++        # model name; resolved in parse_netlist once all .model names are
++        # known.
++        body = tokens[1:]
++        return Element(
++            name,
++            kind,
++            body[:3],
++            value=body[3] if len(body) > 3 else None,
++            line_no=line_no,
++            line=line,
++        )
++    count = _NODE_COUNT.get(kind)
++    if count is None:
++        return Element(name, kind, [], line_no=line_no, line=line)
++    if len(tokens) < 1 + count:
++        return Element(name, kind, tokens[1:], line_no=line_no, line=line)
++    nodes = tokens[1:1 + count]
++    rest = tokens[1 + count:]
++    element = Element(name, kind, nodes, line_no=line_no, line=line)
++    if kind in "VI":
++        element.waveform = _parse_waveform(rest, line)
++    elif rest:
++        element.value = rest[0]
++    return element
++
++
++def parse_netlist(text: str, path: Optional[str] = None) -> Netlist:
++    """Parse the text of a SPICE netlist as eSim writes it."""
++    elements: List[Element] = []
++    analyses: List[Analysis] = []
++    plot_nodes: List[str] = []
++    subckts: List[str] = []
++    models: set = set()
++    title = ""
++    depth = 0  # inside .subckt
++    in_control = False
++    logical = _logical_lines(text)
++    for index, (line_no, raw) in enumerate(logical):
++        line = _strip_inline_comment(raw).strip()
++        if index == 0:
++            # SPICE: the first line is always the title, with or without '*'
++            title = line.lstrip("* ").strip()
++            continue
++        if not line or line.startswith("*"):
++            continue
++        low = line.lower()
++        tokens = line.split()
++        head = tokens[0].lower()
++        if head == ".control":
++            in_control = True
++            continue
++        if head == ".endc":
++            in_control = False
++            continue
++        if in_control:
++            if head == "plot":
++                for match in re.finditer(
++                    r"\bv\(\s*([^),\s]+)\s*(?:,\s*([^)\s]+)\s*)?\)", low
++                ):
++                    plot_nodes.append(match.group(1))
++            elif head in ("tran", "ac", "dc", "op", "noise"):
++                analyses.append(Analysis(head, tokens[1:], line_no, line))
++            continue
++        if head == ".subckt":
++            depth += 1
++            if len(tokens) > 1:
++                subckts.append(tokens[1].lower())
++            continue
++        if head == ".ends":
++            depth = max(0, depth - 1)
++            continue
++        if depth:
++            continue
++        if head.startswith("."):
++            kind = head[1:]
++            if kind == "model" and len(tokens) > 1:
++                models.add(tokens[1].lower())
++            if kind in (
++                "tran",
++                "ac",
++                "dc",
++                "op",
++                "noise",
++                "tf",
++                "pz",
++                "sens",
++                "disto",
++            ):
++                analyses.append(Analysis(kind, tokens[1:], line_no, line))
++            continue
++        element = _parse_element(tokens, line_no, line)
++        if element is not None:
++            elements.append(element)
++    for element in elements:
++        if element.kind != "Q":
++            continue
++        body = element.line.split()[1:]
++        if (
++            len(body) >= 5
++            and body[3].lower() not in models
++            and body[4].lower() in models
++        ):
++            element.nodes, element.value = body[:4], body[4]
++    # eSim wraps plot lines in `if $?batchmode = 0 ... end`; they are still
++    # plain `plot` lines inside .control, so the loop above catches them.
++    seen: Dict[str, None] = {}
++    for node in plot_nodes:
++        seen.setdefault(node, None)
++    return Netlist(
++        path=path,
++        title=title,
++        elements=elements,
++        analyses=analyses,
++        plot_nodes=list(seen),
++        subckt_names=subckts,
++        lines=text.splitlines(),
++    )
++
++
++def load_netlist(path: str) -> Netlist:
++    """Read and parse a netlist file."""
++    with open(path, encoding="utf-8", errors="replace") as handle:
++        return parse_netlist(handle.read(), path)
+diff --git a/src/chatbot/sim_doctor/rawfile.py b/src/chatbot/sim_doctor/rawfile.py
+new file mode 100644
+index 00000000..361d3581
+--- /dev/null
++++ b/src/chatbot/sim_doctor/rawfile.py
+@@ -0,0 +1,195 @@
++"""Read the ASCII rawfile eSim writes after every run (``plot_data.raw``).
++
++eSim's generated ``.control`` block ends with ``set filetype=ascii`` and
++``write plot_data.raw`` (kicadtoNgspice/KicadtoNgspice.py), so the waveform
++data of every successful run is available in text form in the project
++directory. A file may hold several plots (one per analysis); each is kept.
++
++The parser started from the ASCII reader in my earlier eSim-Copilot-Logic
++``simulation_auditor.py`` and keeps its rules: Not-a-number samples are
++recorded, never silently turned into 0, and the declared point count caps
++the read so a truncated file is reported instead of misread.
++"""
++
++from __future__ import annotations
++
++import math
++import os
++import re
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional
++
++MAX_BYTES = (
++    50_000_000  # bigger files are skipped, not parsed on the GUI thread
++)
++
++
++@dataclass
++class Plot:
++    """One plot of an ASCII ngspice rawfile."""
++
++    name: str  # "Transient Analysis", "AC Analysis", ...
++    flags: str  # "real" or "complex"
++    variables: List[str]  # lower-case names in column order
++    types: List[str]  # "time", "voltage", "current", "frequency"
++    data: Dict[str, List[float]]  # magnitude for complex; may hold NaN/Inf
++    non_finite: Dict[str, int] = field(default_factory=dict)
++    declared_points: int = 0
++    notes: List[str] = field(default_factory=list)
++
++    @property
++    def scale(self) -> List[float]:
++        """The values of the first vector: time, frequency or sweep."""
++        return self.data[self.variables[0]] if self.variables else []
++
++    @property
++    def kind(self) -> str:
++        """ngspice plot names: "Transient Analysis", "AC Analysis",
++        "DC transfer characteristic", "Operating Point", "Noise ...".
++        Matched by prefix: "characteristic" contains "ac"."""
++        low = self.name.lower().strip()
++        for prefix, kind in (
++            ("transient", "tran"),
++            ("ac analysis", "ac"),
++            ("dc transfer", "dc"),
++            ("dc analysis", "dc"),
++            ("operating point", "op"),
++            ("noise", "noise"),
++        ):
++            if low.startswith(prefix):
++                return kind
++        return "other"
++
++    def voltage_vectors(self) -> List[str]:
++        """Names of the voltage vectors."""
++        return [
++            n
++            for n, t in zip(self.variables[1:], self.types[1:])
++            if t == "voltage"
++        ]
++
++    def current_vectors(self) -> List[str]:
++        """Names of the current vectors."""
++        return [
++            n
++            for n, t in zip(self.variables[1:], self.types[1:])
++            if t == "current"
++        ]
++
++
++class RawFileError(Exception):
++    """The rawfile cannot be read."""
++
++    pass
++
++
++def _float(token: str) -> Optional[float]:
++    """float(), plus the spellings of NaN/Inf that ngspice builds made with
++    MSVC write: -nan(ind), 1.#IND, 1.#INF, -1.#QNAN."""
++    try:
++        return float(token)
++    except ValueError:
++        low = token.lower()
++        if "nan" in low or "#ind" in low:
++            return float("nan")
++        if "inf" in low:
++            return float("-inf") if low.startswith("-") else float("inf")
++        return None
++
++
++def _parse_number(token: str, complex_flag: bool) -> Optional[float]:
++    if complex_flag:
++        real, _, imag = token.partition(",")
++        re_part, im_part = _float(real), (_float(imag) if imag else 0.0)
++        if re_part is None or im_part is None:
++            return None
++        return math.hypot(re_part, im_part)
++    return _float(token)
++
++
++def parse_raw(text: str) -> List[Plot]:
++    """Parse the text of an ASCII rawfile into its plots."""
++    if re.search(r"(?im)^Binary:\s*$", text):
++        raise RawFileError("binary rawfile: only ASCII rawfiles are supported")
++    plots: List[Plot] = []
++    # Each plot starts with a "Title:" header line.
++    chunks = re.split(r"(?m)^(?=Title:)", text)
++    for chunk in chunks:
++        if "Variables:" not in chunk:
++            continue
++        plots.append(_parse_plot(chunk))
++    return plots
++
++
++def _header(chunk: str, key: str) -> str:
++    match = re.search(rf"(?im)^{re.escape(key)}:\s*(.*)$", chunk)
++    return match.group(1).strip() if match else ""
++
++
++def _parse_plot(chunk: str) -> Plot:
++    name = _header(chunk, "Plotname")
++    flags = _header(chunk, "Flags").lower()
++    complex_flag = "complex" in flags
++    nvars = int(_header(chunk, "No. Variables") or 0)
++    npts = int(_header(chunk, "No. Points") or 0)
++    head, _, body = chunk.partition("Values:")
++    var_text = head.split("Variables:", 1)[1] if "Variables:" in head else ""
++    variables: List[str] = []
++    types: List[str] = []
++    for line in var_text.strip().splitlines():
++        parts = line.split()
++        if len(parts) >= 3 and parts[0].isdigit():
++            variables.append(parts[1].lower())
++            types.append(parts[2].lower())
++    nvars = nvars or len(variables)
++    data: Dict[str, List[float]] = {v: [] for v in variables}
++    non_finite: Dict[str, int] = {}
++    tokens = body.split()
++    stride = nvars + 1
++    points = 0
++    cursor = 0
++    truncated = False
++    while cursor + stride <= len(tokens) and (not npts or points < npts):
++        cursor += 1  # point index
++        for column in range(nvars):
++            value = _parse_number(tokens[cursor], complex_flag)
++            cursor += 1
++            if value is None:
++                truncated = True
++                break
++            name_ = variables[column] if column < len(variables) else None
++            if name_ is None:
++                continue
++            if not math.isfinite(value):
++                # kept in place so every column stays aligned with the scale
++                non_finite[name_] = non_finite.get(name_, 0) + 1
++            data[name_].append(value)
++        if truncated:
++            break
++        points += 1
++    notes = []
++    if truncated or (npts and points < npts):
++        notes.append(
++            f"rawfile declares {npts} points but only {points} could be read"
++        )
++    return Plot(
++        name=name,
++        flags=flags,
++        variables=variables,
++        types=types,
++        data=data,
++        non_finite=non_finite,
++        declared_points=npts,
++        notes=notes,
++    )
++
++
++def load_raw(path: str) -> List[Plot]:
++    """Read and parse an ASCII rawfile."""
++    size = os.path.getsize(path)
++    if size > MAX_BYTES:
++        raise RawFileError(
++            f"rawfile is {size // 1_000_000} MB; too large to check"
++        )
++    with open(path, encoding="utf-8", errors="replace") as handle:
++        return parse_raw(handle.read())
+diff --git a/src/chatbot/sim_doctor/report.py b/src/chatbot/sim_doctor/report.py
+new file mode 100644
+index 00000000..a6a281ba
+--- /dev/null
++++ b/src/chatbot/sim_doctor/report.py
+@@ -0,0 +1,159 @@
++"""Run every check on an eSim project and collect one report."""
++
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass, field
++from typing import Dict, List, Optional
++
++from .console import check_console
++from .findings import ERROR, INFO, WARNING, Finding, sort_findings
++from .health import check_plots
++from .lint import lint
++from .netlist import Netlist, load_netlist
++from .rawfile import RawFileError, load_raw
++
++RAW_NAME = "plot_data.raw"
++
++
++@dataclass
++class Report:
++    """Everything the Simulation Doctor found for one project."""
++
++    project_dir: str
++    netlist_path: Optional[str]
++    raw_path: Optional[str]
++    findings: List[Finding] = field(default_factory=list)
++    notes: List[str] = field(default_factory=list)  # why a stage was skipped
++    netlist: Optional[Netlist] = None
++
++    def count(self, severity: str) -> int:
++        """Number of findings with the given severity."""
++        return sum(1 for f in self.findings if f.severity == severity)
++
++    @property
++    def healthy(self) -> bool:
++        """True if there are no errors or warnings."""
++        return not any(f.severity in (ERROR, WARNING) for f in self.findings)
++
++    def summary(self) -> str:
++        """One line such as: 1 error, 2 warnings."""
++        if not self.findings:
++            return "No problems found."
++        parts = []
++        for sev, word in (
++            (ERROR, "error"),
++            (WARNING, "warning"),
++            (INFO, "note"),
++        ):
++            n = self.count(sev)
++            if n:
++                parts.append(f"{n} {word}{'s' if n > 1 else ''}")
++        return ", ".join(parts)
++
++    def to_dict(self) -> Dict:
++        """Return the report as a JSON-ready dictionary."""
++        return {
++            "project_dir": self.project_dir,
++            "netlist": self.netlist_path,
++            "rawfile": self.raw_path,
++            "summary": self.summary(),
++            "healthy": self.healthy,
++            "notes": self.notes,
++            "findings": [f.to_dict() for f in self.findings],
++        }
++
++
++def find_netlist(project_dir: str) -> Optional[str]:
++    """The project's main netlist, <stem>.cir.out.
++
++    The stem is the .proj file's name. It is not always the folder's name
++    as given: eSim keys projects by a canonical path, which is lower-cased
++    on case-insensitive filesystems. A folder can also hold the .cir.out of
++    its subcircuits, so "the only .cir.out" is only the last resort.
++    """
++    try:
++        files = os.listdir(project_dir)
++    except OSError:
++        return None
++    outs = {f.lower(): f for f in files if f.lower().endswith(".cir.out")}
++    stems = [f[: -len(".proj")] for f in files if f.lower().endswith(".proj")]
++    stems.append(os.path.basename(os.path.normpath(project_dir)))
++    for stem in stems:
++        match = outs.get(stem.lower() + ".cir.out")
++        if match:
++            return os.path.join(project_dir, match)
++    return (
++        os.path.join(project_dir, next(iter(outs.values())))
++        if len(outs) == 1
++        else None
++    )
++
++
++def diagnose(
++    target: str,
++    console_text: Optional[str] = None,
++    pre_run: bool = True,
++    post_run: bool = True,
++    check_age: bool = True,
++) -> Report:
++    """Check an eSim project directory (or a single netlist file).
++
++    ``console_text`` is the ngspice console of the last run, if known.
++    Post-run checks only use a rawfile that is newer than the netlist, so
++    results of an earlier version of the circuit are never judged
++    (``check_age=False`` turns that off, e.g. for files fresh from git).
++    """
++    if os.path.isfile(target):
++        netlist_path, project_dir = target, os.path.dirname(
++            os.path.abspath(target)
++        )
++    else:
++        project_dir = target
++        netlist_path = find_netlist(project_dir)
++    report = Report(
++        project_dir=project_dir, netlist_path=netlist_path, raw_path=None
++    )
++    net = None
++    if netlist_path:
++        try:
++            net = load_netlist(netlist_path)
++            report.netlist = net
++        except OSError as exc:
++            report.notes.append(f"Could not read the netlist: {exc}")
++    else:
++        report.notes.append(
++            "No .cir.out netlist found; convert the schematic first."
++        )
++    if pre_run and net is not None:
++        report.findings.extend(lint(net))
++    if post_run:
++        raw = os.path.join(project_dir, RAW_NAME)
++        if not os.path.isfile(raw):
++            report.notes.append(
++                "No simulation results (plot_data.raw) yet; "
++                "post-run checks skipped."
++            )
++        elif (
++            check_age
++            and netlist_path
++            and os.path.getmtime(raw) < os.path.getmtime(netlist_path)
++        ):
++            report.notes.append(
++                "plot_data.raw is older than the netlist, so it belongs "
++                "to an earlier version of the circuit; run the "
++                "simulation again to check the results."
++            )
++        else:
++            report.raw_path = raw
++            try:
++                report.findings.extend(check_plots(net, load_raw(raw)))
++            except (RawFileError, OSError, ValueError) as exc:
++                report.notes.append(f"Results not checked: {exc}")
++        if console_text:
++            report.findings.extend(check_console(console_text))
++    codes = {f.code for f in report.findings}
++    if "SD-H07" in codes:  # measured sampling supersedes the requested step
++        report.findings = [f for f in report.findings if f.code != "SD-L06"]
++    report.findings = sort_findings(report.findings)
++    return report
+diff --git a/src/frontEnd/Application.py b/src/frontEnd/Application.py
+index 099ebeb7..866da9b7 100644
+--- a/src/frontEnd/Application.py
++++ b/src/frontEnd/Application.py
+@@ -1319,10 +1319,29 @@ class Application(QtWidgets.QMainWindow):
+                 print("Exception Message:", str(e), traceback.format_exc())
+                 self.obj_appconfig.print_error('Exception Message : '
+                                                + str(e))
++            self._check_simulation_health()
+         else:
+             self._set_sim_status("failed")
+             self._explain_simulation_error()
+ 
++    def _check_simulation_health(self):
++        """Have the Simulation Doctor look at a run that ngspice reported as
++        successful. It works in the background and only opens the AI
++        assistant when the results look wrong (flat or clipped outputs,
++        NaN values, warnings ngspice recovered from, ...)."""
++        project = self.obj_appconfig.current_project["ProjectName"]
++        if self.chatbot_dock is None or project is None:
++            return
++        # A chat widget without the Doctor (older build, test stand-in): skip.
++        review = getattr(self.chatbot_window, "review_simulation", None)
++        if review is None:
++            return
++        review(project, on_problems=self._show_chatbot)
++
++    def _show_chatbot(self):
++        self.chatbot_dock.show()
++        self.chatbot_dock.raise_()
++
+     def _explain_simulation_error(self):
+         """Hand a failed run's ngspice log to the AI assistant, if installed.
+ 
+diff --git a/src/frontEnd/Chatbot.py b/src/frontEnd/Chatbot.py
+index a24256af..d6db1b69 100644
+--- a/src/frontEnd/Chatbot.py
++++ b/src/frontEnd/Chatbot.py
+@@ -26,6 +26,10 @@ from chatbot.chatbot_thread import (
+     detect_topic_switch, get_stt_backend,
+     VISION_MODEL_KEYWORDS,
+ )
++from chatbot.sim_doctor import diagnose as _doctor_diagnose
++from chatbot.sim_doctor.explain import (
++    SYSTEM_PROMPT as _DOCTOR_PROMPT, build_prompt as _doctor_prompt,
++)
+ from PyQt6.QtWidgets import (
+     QWidget, QHBoxLayout, QTextBrowser, QVBoxLayout,
+     QLineEdit, QPushButton, QLabel, QComboBox, QApplication,
+@@ -364,12 +368,83 @@ def _parse_custom_url(url):
+     return scheme, parts
+ 
+ 
++_DOCTOR_STYLE = {
++    "error": ("#fdecea", "#c62828", "&#10060;"),      # red cross
++    "warning": ("#fff8e1", "#8a6100", "&#9888;"),     # warning sign
++    "info": ("#eef4ff", "#2d6cdf", "&#8505;"),        # info
++}
++
++
++def _doctor_bubble(report, timestamp):
++    """Render a Simulation Doctor report as one assistant-side card."""
++    if not report.findings:
++        notes = "".join(
++            f"<br>{_escape_text_preserve_breaks(n)}" for n in report.notes)
++        body = ("<b>&#129658; Simulation Doctor</b> &mdash; "
++                f"no problems found.{notes}")
++        rows = ""
++    else:
++        body = (f"<b>&#129658; Simulation Doctor</b> &mdash; "
++                f"{_escape_text_preserve_breaks(report.summary())}")
++        rows = ""
++        for f in report.findings:
++            bg, fg, icon = _DOCTOR_STYLE.get(f.severity,
++                                             _DOCTOR_STYLE["info"])
++            title = _escape_text_preserve_breaks(f.title)
++            detail = _escape_text_preserve_breaks(f.detail)
++            suggestion = _escape_text_preserve_breaks(f.suggestion)
++            rows += (
++                f'<tr><td style="background-color:{bg};'
++                f'border-left:4px solid {fg};'
++                f'padding:6px 10px;font-size:12px;color:#2b2b2b;">'
++                f'<span style="color:{fg};"><b>{icon} {title}</b></span> '
++                f'<span style="color:#999;font-size:10px;">{f.code}</span>'
++                f'<br>{detail}<br>'
++                f'<i>What to do:</i> {suggestion}'
++                '</td></tr><tr><td style="padding:2px;"></td></tr>'
++            )
++    return (
++        '<table width="100%" cellpadding="0" cellspacing="0">'
++        '<tr><td style="background-color:#e8f6f3;border-radius:10px;'
++        'padding:8px 14px;'
++        f'font-size:12px;color:#00594f;">{body}</td></tr>'
++        '<tr><td style="padding:2px;"></td></tr>'
++        f'{rows}'
++        f'<tr><td style="color:#999;font-size:10px;padding:1px 2px 6px 2px;">'
++        f'Simulation Doctor &nbsp;&middot;&nbsp; {timestamp}</td></tr></table>'
++    )
++
++
++class SimDoctorWorker(QThread):
++    """Runs the Simulation Doctor's checks off the GUI thread: a long
++    transient run can leave a rawfile of tens of megabytes."""
++    report_signal = pyqtSignal(object)
++
++    def __init__(self, target, console_text=None, post_run=True):
++        super().__init__()
++        self.target = target
++        self.console_text = console_text
++        self.post_run = post_run
++
++    def run(self):
++        """Run the checks and emit the report, or None on failure."""
++        try:
++            report = _doctor_diagnose(self.target,
++                                      console_text=self.console_text,
++                                      post_run=self.post_run)
++        except Exception as e:      # a checker bug must never disturb eSim
++            print(f"[Simulation Doctor] check failed: {e}")
++            report = None
++        self.report_signal.emit(report)
++
++
+ def _session_kind_badge(kind: str) -> str:
+     colors = {
+         "text": ("#eef4ff", "#2d6cdf"),
+         "image": ("#eefaf0", "#1f8b4c"),
+         "netlist": ("#fff4e8", "#b86a00"),
+         "simulation_error": ("#fff0f0", "#c62828"),
++        "simulation_health": ("#e8f6f3", "#00796b"),
+     }
+     bg, fg = colors.get(kind, ("#f0f0f0", "#666"))
+     label = {
+@@ -377,6 +452,7 @@ def _session_kind_badge(kind: str) -> str:
+         "image": "Image",
+         "netlist": "Netlist",
+         "simulation_error": "Sim Error",
++        "simulation_health": "Sim Health",
+     }.get(kind, kind.title())
+     return (
+         f'<span style="background:{bg};color:{fg};'
+@@ -2945,6 +3021,96 @@ class ChatbotGUI(QWidget):
+ 
+     # ── Debug helpers ────────────────────────────────────────────────
+ 
++    # ── Simulation Doctor ──────────────────────────────────────────
++    def review_simulation(self, project_dir, on_problems=None,
++                          quiet_when_healthy=True):
++        """Check a run that ngspice reported as successful.
++
++        Reads the console NgspiceWidget kept as ngspice_console.log and the
++        plot_data.raw of the run. When the results look wrong, calls
++        on_problems (to bring the panel forward), shows the findings in a
++        new chat session and asks the model to explain them.
++        """
++        log = os.path.join(project_dir, "ngspice_console.log")
++        console = None
++        try:
++            if os.path.isfile(log):
++                with open(log, encoding="utf-8", errors="replace") as f:
++                    console = f.read()
++        except OSError as e:
++            print(f"[Simulation Doctor] could not read {log}: {e}")
++        self._run_doctor(SimDoctorWorker(project_dir, console), on_problems,
++                         quiet_when_healthy)
++
++    def check_netlist_health(self, netlist_path):
++        """Netlist-only checks, before simulating (Project Explorer menu)."""
++        self._run_doctor(SimDoctorWorker(netlist_path, post_run=False),
++                         None, False)
++
++    def _run_doctor(self, worker, on_problems, quiet_when_healthy):
++        # Only the newest check may report: an older one finishing late
++        # (e.g. on a big rawfile) must not overwrite a newer result.
++        self._doctor_seq = getattr(self, "_doctor_seq", 0) + 1
++        seq = self._doctor_seq
++        if not hasattr(self, "_doctor_workers"):
++            self._doctor_workers = set()
++        worker.report_signal.connect(
++            lambda report: self._on_doctor_report(seq, report, on_problems,
++                                                  quiet_when_healthy))
++        worker.finished.connect(lambda: self._doctor_workers.discard(worker))
++        worker.finished.connect(worker.deleteLater)
++        self._doctor_workers.add(worker)
++        worker.start()
++
++    def _on_doctor_report(self, seq, report, on_problems, quiet_when_healthy):
++        if seq != self._doctor_seq:
++            return
++        try:
++            self._show_doctor_report(report, on_problems, quiet_when_healthy)
++        except Exception as e:      # never let the Doctor take eSim down
++            print(f"[Simulation Doctor] could not show the report: {e}")
++
++    def _show_doctor_report(self, report, on_problems, quiet_when_healthy):
++        if report is None or (report.healthy and quiet_when_healthy):
++            return
++        if self._is_generating:
++            # A reply is streaming: its typing/stream anchor rewrites the end
++            # of the chat, which would erase the card. Show it afterwards.
++            self._pending_doctor = (report, on_problems, quiet_when_healthy)
++            QTimer.singleShot(500, self._flush_pending_doctor)
++            return
++        if on_problems is not None:
++            on_problems()
++        if not report.healthy:
++            # Its own session: _new_chat saves the user's conversation first,
++            # so the Doctor never overwrites a chat on disk.
++            self._new_chat()
++        self.chat_display.append(_doctor_bubble(report, _get_time()))
++        self._scroll_to_bottom()
++        if report.healthy:
++            return
++        self._current_session_kind = "simulation_health"
++        self.chat_history = [
++            f"User: {_DOCTOR_PROMPT}\n\n{_doctor_prompt(report)}"]
++        self._retry_history = list(self.chat_history)
++        self._last_user_text = "Explain the Simulation Doctor findings"
++        self._switch_to_text_model()
++        self._start_thinking()
++        self._launch_text_worker(self.chat_history)
++
++    def _flush_pending_doctor(self):
++        pending = getattr(self, "_pending_doctor", None)
++        if pending is None:
++            return
++        if self._is_generating:
++            QTimer.singleShot(500, self._flush_pending_doctor)
++            return
++        self._pending_doctor = None
++        try:
++            self._show_doctor_report(*pending)
++        except Exception as e:
++            print(f"[Simulation Doctor] could not show the report: {e}")
++
+     def debug_ollama(self):
+         self._current_session_kind = "simulation_error"
+         self.chat_display.append(
+diff --git a/src/frontEnd/ProjectExplorer.py b/src/frontEnd/ProjectExplorer.py
+index 23644b30..0c03f51e 100644
+--- a/src/frontEnd/ProjectExplorer.py
++++ b/src/frontEnd/ProjectExplorer.py
+@@ -534,6 +534,22 @@ class ProjectExplorer(QtWidgets.QWidget):
+             return
+         action.triggered.connect(
+             lambda: self._analyze_netlist_in_chatbot(netlist))
++        health = menu.addAction(self.tr("Check Simulation Health"))
++        health.triggered.connect(
++            lambda: self._check_health_in_chatbot(
++                path if level == 0 else netlist, level == 0))
++
++    def _check_health_in_chatbot(self, target, is_project):
++        """Run the Simulation Doctor on a project (netlist and last results)
++        or on a single netlist, and show its report in the AI assistant."""
++        main_window = self.window()
++        main_window.chatbot_dock.show()
++        main_window.chatbot_dock.raise_()
++        if is_project:
++            main_window.chatbot_window.review_simulation(
++                target, quiet_when_healthy=False)
++        else:
++            main_window.chatbot_window.check_netlist_health(target)
+ 
+     def _analyze_netlist_in_chatbot(self, netlist_path):
+         """Send a netlist to the AI assistant and bring its panel forward."""
+diff --git a/src/frontEnd/tests/test_sim_doctor_integration.py b/src/frontEnd/tests/test_sim_doctor_integration.py
+new file mode 100644
+index 00000000..325a7737
+--- /dev/null
++++ b/src/frontEnd/tests/test_sim_doctor_integration.py
+@@ -0,0 +1,360 @@
++"""The Simulation Doctor inside the AI assistant.
++
++After a run that ngspice reports as successful, the main window hands the
++project to ChatbotGUI.review_simulation; the checks run in a worker
++thread, and only a report with problems opens the panel and starts an
++explanation. These tests use real projects on disk and the real checks,
++but never start Ollama.
++"""
++
++import os
++import sys
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++_FE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
++if _FE not in sys.path:
++    sys.path.insert(0, _FE)
++
++from chatbot.sim_doctor import diagnose  # noqa: E402
++
++CLIPPED_NET = """* clipped stage
++vcc vcc gnd dc 12
++v1 in gnd sin(0 1 1k 0 0)
++r1 in out 1k
++.tran 10e-06 5e-03 0e-03
++.control
++run
++plot v(out)
++.endc
++.end
++"""
++
++HEALTHY_NET = CLIPPED_NET.replace("* clipped stage", "* fine")
++
++
++def _raw(out):
++    import math
++
++    n = 1001
++    rows = []
++    for p in range(n):
++        t = 5e-3 * p / (n - 1)
++        rows.append(
++            f" {p}\t{t:.15e}\n\t{math.sin(2 * math.pi * 1e3 * t):.15e}\n"
++            f"\t{out(t):.15e}\n"
++        )
++    return (
++        "Title: * t\nDate: x\nPlotname: Transient Analysis\nFlags: real\n"
++        f"No. Variables: 3\nNo. Points: {n}\nVariables:\n"
++        "\t0\ttime\ttime\n\t1\tv(in)\tvoltage\n\t2\tv(out)\tvoltage\nValues:\n"
++        + "".join(rows)
++    )
++
++
++def _project(tmp_path, net, out, console=""):
++    import math
++    import time
++
++    project = tmp_path / "amp"
++    project.mkdir()
++    (project / "amp.cir.out").write_text(net)
++    raw = project / "plot_data.raw"
++    raw.write_text(_raw(lambda t: out(math.sin(2 * math.pi * 1e3 * t))))
++    later = time.time() + 5
++    os.utime(raw, (later, later))
++    (project / "ngspice_console.log").write_text(console)
++    return project
++
++
++def _gui(busy=False):
++    """A ChatbotGUI stand-in carrying only what the Doctor path touches."""
++    from frontEnd import Chatbot
++
++    gui = MagicMock()
++    gui._is_generating = busy
++    gui._doctor_seq = 0
++    gui._pending_doctor = None
++    for name in (
++        "_show_doctor_report",
++        "_run_doctor",
++        "review_simulation",
++        "check_netlist_health",
++        "_on_doctor_report",
++        "_flush_pending_doctor",
++    ):
++        setattr(gui, name, getattr(Chatbot.ChatbotGUI, name).__get__(gui))
++    return gui
++
++
++def test_clipped_run_opens_panel_and_asks_the_model(tmp_path):
++    from frontEnd import Chatbot
++
++    report = diagnose(
++        str(_project(tmp_path, CLIPPED_NET, lambda s: min(s, 0.4)))
++    )
++    gui = _gui()
++    opened = []
++
++    Chatbot.ChatbotGUI._show_doctor_report(
++        gui, report, lambda: opened.append(1), True
++    )
++
++    assert opened == [1]
++    card = gui.chat_display.append.call_args[0][0]
++    assert "Simulation Doctor" in card and "SD-H04" in card
++    history = gui._launch_text_worker.call_args[0][0]
++    assert "SD-H04" in history[0] and history[0].startswith("User: ")
++    assert gui._current_session_kind == "simulation_health"
++    # the user's chat is saved, not overwritten
++    gui._new_chat.assert_called_once()
++    gui._switch_to_text_model.assert_called_once()
++
++
++def test_healthy_run_stays_quiet(tmp_path):
++    from frontEnd import Chatbot
++
++    report = diagnose(str(_project(tmp_path, HEALTHY_NET, lambda s: 0.5 * s)))
++    gui = _gui()
++    opened = []
++
++    Chatbot.ChatbotGUI._show_doctor_report(
++        gui, report, lambda: opened.append(1), True
++    )
++
++    assert report.healthy and opened == []
++    gui.chat_display.append.assert_not_called()
++    gui._launch_text_worker.assert_not_called()
++
++
++def test_asked_for_check_reports_even_when_healthy(tmp_path):
++    from frontEnd import Chatbot
++
++    report = diagnose(str(_project(tmp_path, HEALTHY_NET, lambda s: 0.5 * s)))
++    gui = _gui()
++
++    Chatbot.ChatbotGUI._show_doctor_report(gui, report, None, False)
++
++    assert "no problems found" in gui.chat_display.append.call_args[0][0]
++    gui._launch_text_worker.assert_not_called()
++
++
++def test_report_waits_for_a_reply_in_progress(tmp_path, qapp):
++    # The stream anchor rewrites the end of the chat while a reply streams,
++    # which would erase a card appended now: the report waits instead.
++    from frontEnd import Chatbot
++
++    report = diagnose(
++        str(_project(tmp_path, CLIPPED_NET, lambda s: min(s, 0.4)))
++    )
++    gui = _gui(busy=True)
++
++    Chatbot.ChatbotGUI._show_doctor_report(gui, report, None, True)
++
++    gui.chat_display.append.assert_not_called()
++    gui._new_chat.assert_not_called()
++    assert gui._pending_doctor[0] is report
++
++    Chatbot.ChatbotGUI._flush_pending_doctor(gui)  # still busy: keeps waiting
++    gui.chat_display.append.assert_not_called()
++    gui._is_generating = False
++    Chatbot.ChatbotGUI._flush_pending_doctor(gui)
++
++    assert "SD-H04" in gui.chat_display.append.call_args[0][0]
++    gui._launch_text_worker.assert_called_once()
++    assert gui._pending_doctor is None
++
++
++def test_only_the_newest_check_reports(tmp_path):
++    from frontEnd import Chatbot
++
++    report = diagnose(
++        str(_project(tmp_path, CLIPPED_NET, lambda s: min(s, 0.4)))
++    )
++    gui = _gui()
++    gui._doctor_seq = 2
++
++    Chatbot.ChatbotGUI._on_doctor_report(gui, 1, report, None, True)  # stale
++    gui.chat_display.append.assert_not_called()
++    Chatbot.ChatbotGUI._on_doctor_report(gui, 2, report, None, True)
++    gui.chat_display.append.assert_called()
++
++
++def test_report_errors_never_reach_qt(tmp_path):
++    from frontEnd import Chatbot
++
++    report = diagnose(
++        str(_project(tmp_path, CLIPPED_NET, lambda s: min(s, 0.4)))
++    )
++    gui = _gui()
++    gui._new_chat.side_effect = RuntimeError("boom")
++
++    Chatbot.ChatbotGUI._on_doctor_report(
++        gui, 0, report, None, True
++    )  # must not raise
++
++
++def test_failed_check_is_silent():
++    from frontEnd import Chatbot
++
++    gui = _gui()
++    Chatbot.ChatbotGUI._show_doctor_report(gui, None, MagicMock(), True)
++    gui.chat_display.append.assert_not_called()
++
++
++def test_worker_reads_console_and_reports(tmp_path, qapp):
++    from frontEnd import Chatbot
++
++    project = _project(
++        tmp_path,
++        CLIPPED_NET,
++        lambda s: min(s, 0.4),
++        console="Warning: singular matrix:  check node out\n",
++    )
++    log = (project / "ngspice_console.log").read_text()
++    worker = Chatbot.SimDoctorWorker(str(project), log)
++    got = []
++    worker.report_signal.connect(got.append)
++
++    worker.run()  # synchronously
++
++    codes = {f.code for f in got[0].findings}
++    assert {"SD-H04", "SD-C05"} <= codes
++
++
++def test_worker_survives_a_checker_crash(monkeypatch, qapp):
++    from frontEnd import Chatbot
++
++    def boom(*a, **k):
++        raise RuntimeError("bug")
++
++    monkeypatch.setattr(Chatbot, "_doctor_diagnose", boom)
++    worker = Chatbot.SimDoctorWorker("/nowhere")
++    got = []
++    worker.report_signal.connect(got.append)
++
++    worker.run()
++
++    assert got == [None]
++
++
++def test_card_escapes_netlist_text():
++    from frontEnd import Chatbot
++    from chatbot.sim_doctor.findings import Finding
++
++    report = SimpleNamespace(
++        findings=[
++            Finding(
++                "SD-L03", "error", "r<1> twice", "a & b", "fix <it>", "pre-run"
++            )
++        ],
++        notes=[],
++        summary=lambda: "1 error",
++    )
++    card = Chatbot._doctor_bubble(report, "10:00")
++    assert "r&lt;1&gt;" in card and "a &amp; b" in card and "<it>" not in card
++
++
++def test_card_text_has_its_own_colour():
++    """The card has a light background, so its text must not inherit the
++    panel's text colour, which is light in eSim's dark theme."""
++    from frontEnd import Chatbot
++    from chatbot.sim_doctor.findings import Finding
++
++    for severity in ("error", "warning", "info"):
++        report = SimpleNamespace(
++            findings=[Finding("SD-X", severity, "t", "d", "s", "post-run")],
++            notes=[],
++            summary=lambda: "1 problem",
++        )
++        card = Chatbot._doctor_bubble(report, "10:00")
++        finding_cell = card.split("border-left:")[1].split(">")[0]
++        assert "color:#2b2b2b" in finding_cell
++
++
++# ── main window wiring ────────────────────────────────────────────────
++
++
++@pytest.fixture
++def current_project(tmp_path, monkeypatch):
++    from configuration.Appconfig import Appconfig
++
++    project = tmp_path / "amp"
++    project.mkdir()
++    monkeypatch.setitem(Appconfig.current_project, "ProjectName", str(project))
++    return project
++
++
++def _window(chat_window, dock=True):
++    from frontEnd.Application import Application
++
++    win = MagicMock()
++    win.chatbot_dock = MagicMock() if dock else None
++    win.chatbot_window = chat_window
++    win.obj_appconfig.current_project = {"ProjectName": None}
++    return win, Application
++
++
++def test_successful_run_is_sent_to_the_doctor(current_project):
++    chat = MagicMock()
++    win, Application = _window(chat)
++    win.obj_appconfig.current_project = {"ProjectName": str(current_project)}
++
++    Application._check_simulation_health(win)
++
++    args, kwargs = chat.review_simulation.call_args
++    assert args == (str(current_project),)
++    kwargs["on_problems"]()
++    win._show_chatbot.assert_called_once()
++
++
++def test_no_doctor_without_assistant_or_project(current_project):
++    chat = MagicMock()
++    win, Application = _window(chat, dock=False)
++    win.obj_appconfig.current_project = {"ProjectName": str(current_project)}
++    Application._check_simulation_health(win)
++
++    win, Application = _window(chat)  # no current project
++    Application._check_simulation_health(win)
++
++    chat.review_simulation.assert_not_called()
++
++
++def test_chat_widget_without_doctor_is_skipped(current_project):
++    chat = SimpleNamespace()  # e.g. a test stand-in
++    win, Application = _window(chat)
++    win.obj_appconfig.current_project = {"ProjectName": str(current_project)}
++
++    Application._check_simulation_health(win)  # must not raise
++
++
++def test_explorer_menu_offers_health_check(qapp):
++    from PyQt6.QtWidgets import QMenu
++    from frontEnd.ProjectExplorer import ProjectExplorer
++
++    explorer = MagicMock()
++    explorer.window.return_value.chatbot_dock = MagicMock()
++    explorer._projectLabel.return_value = "amp"
++    explorer.tr.side_effect = lambda s: s
++    explorer._check_health_in_chatbot.side_effect = (
++        lambda t, p: ProjectExplorer._check_health_in_chatbot(explorer, t, p)
++    )
++    menu = QMenu()
++
++    ProjectExplorer._add_chatbot_actions(explorer, menu, 0, "/proj/amp")
++    actions = {a.text(): a for a in menu.actions()}
++    actions["Check Simulation Health"].trigger()
++    ProjectExplorer._add_chatbot_actions(
++        explorer, menu, 1, "/proj/amp/amp.cir.out"
++    )
++    [a for a in menu.actions() if a.text() == "Check Simulation Health"][
++        1
++    ].trigger()
++
++    chat = explorer.window.return_value.chatbot_window
++    chat.review_simulation.assert_called_once_with(
++        "/proj/amp", quiet_when_healthy=False
++    )
++    chat.check_netlist_health.assert_called_once_with("/proj/amp/amp.cir.out")
+diff --git a/src/ngspiceSimulation/NgspiceWidget.py b/src/ngspiceSimulation/NgspiceWidget.py
+index f3d7c367..22e36a94 100644
+--- a/src/ngspiceSimulation/NgspiceWidget.py
++++ b/src/ngspiceSimulation/NgspiceWidget.py
+@@ -253,6 +253,7 @@ class NgspiceWidget(QtWidgets.QWidget):
+         self._run_state['finished'] = False
+         self._register_process(self.process)
+         self._clear_error_log()
++        self._clear_console_log()
+ 
+     def _error_log_path(self) -> str:
+         return os.path.join(self.project_dir, "ngspice_error.log")
+@@ -273,6 +274,36 @@ class NgspiceWidget(QtWidgets.QWidget):
+         except OSError as e:
+             logger.error(f"Could not write ngspice error log: {e}")
+ 
++    def _console_log_path(self) -> str:
++        return os.path.join(self.project_dir, "ngspice_console.log")
++
++    def _write_console_log(self) -> None:
++        """Keep a successful run's ngspice output for the Simulation Doctor.
++
++        ngspice often recovers from trouble (gmin stepping, a dropped model
++        parameter, a timestep that got too small) and still exits with 0;
++        those warnings are only in the console. Same filtering as the error
++        log: eSim's own "[eSim] ..." lines are left out.
++        """
++        console = self.terminal_ui.simulationConsole.toPlainText()
++        output = "".join(line for line in console.splitlines(keepends=True)
++                         if not line.startswith("[eSim]"))
++        try:
++            with open(self._console_log_path(), "w", encoding="utf-8") as log:
++                log.write(output)
++        except OSError as e:
++            logger.error(f"Could not write ngspice console log: {e}")
++
++    def _clear_console_log(self) -> None:
++        """Drop the previous run's console log, so that it is never
++        read as this run's."""
++        try:
++            os.remove(self._console_log_path())
++        except FileNotFoundError:
++            pass
++        except OSError as e:
++            logger.error(f"Could not remove old ngspice console log: {e}")
++
+     def _clear_error_log(self) -> None:
+         """Drop the previous failure's log so it is never mistaken for this run's."""
+         try:
+@@ -633,6 +664,7 @@ class NgspiceWidget(QtWidgets.QWidget):
+             if self.terminal_ui.simulationCancelled:
+                 self._show_cancellation_message()
+             elif self._is_simulation_successful(exit_status, exit_code, error_type):
++                self._write_console_log()
+                 self._show_success_message()
+ 
+                 # On redo-simulation, TerminalUi sets "redoPlotFlag" on the process
+diff --git a/src/ngspiceSimulation/tests/test_ngspice_console_log.py b/src/ngspiceSimulation/tests/test_ngspice_console_log.py
+new file mode 100644
+index 00000000..c68e5d7b
+--- /dev/null
++++ b/src/ngspiceSimulation/tests/test_ngspice_console_log.py
+@@ -0,0 +1,97 @@
++"""A successful run's console is kept as <project>/ngspice_console.log.
++
++The Simulation Doctor reads it for warnings ngspice recovered from (gmin
++stepping, dropped model parameters, "timestep too small"). Like
++test_ngspice_error_log, these avoid constructing the widget.
++"""
++
++from unittest.mock import MagicMock
++
++import pytest
++from PyQt6 import QtCore
++
++from ngspiceSimulation.NgspiceWidget import NgspiceWidget
++
++
++def _widget(tmp_path, console="", cancelled=False, succeeded=True):
++    widget = MagicMock()
++    widget.project_dir = str(tmp_path)
++    widget.terminal_ui.simulationConsole.toPlainText.return_value = console
++    widget.terminal_ui.simulationCancelled = cancelled
++    widget._run_state = {"finished": False}
++    widget.uses_dcosim = False
++    widget.process.error.return_value = (
++        QtCore.QProcess.ProcessError.UnknownError
++    )
++    widget._is_simulation_successful.return_value = succeeded
++    widget._console_log_path.side_effect = (
++        lambda: NgspiceWidget._console_log_path(widget)
++    )
++    return widget
++
++
++def test_console_log_lives_in_the_project_directory(tmp_path):
++    assert NgspiceWidget._console_log_path(_widget(tmp_path)) == str(
++        tmp_path / "ngspice_console.log"
++    )
++
++
++def test_successful_run_console_is_saved_without_esim_lines(tmp_path):
++    console = (
++        "[eSim] Starting ngspice ...\n"
++        "Note: Starting dynamic gmin stepping\n"
++        "Warning: singular matrix:  check node mid\n"
++    )
++    NgspiceWidget._write_console_log(_widget(tmp_path, console=console))
++
++    written = (tmp_path / "ngspice_console.log").read_text()
++    assert written == (
++        "Note: Starting dynamic gmin stepping\n"
++        "Warning: singular matrix:  check node mid\n"
++    )
++
++
++def test_unwritable_project_does_not_break_the_run(tmp_path):
++    NgspiceWidget._write_console_log(
++        _widget(tmp_path / "missing", console="x")
++    )
++
++
++def test_run_start_removes_the_previous_console_log(tmp_path):
++    log = tmp_path / "ngspice_console.log"
++    log.write_text("old run")
++    widget = _widget(tmp_path)
++
++    NgspiceWidget._clear_console_log(widget)
++    NgspiceWidget._clear_console_log(widget)  # already gone: still fine
++
++    assert not log.exists()
++
++
++def test_every_run_start_clears_both_logs(tmp_path):
++    widget = _widget(tmp_path)
++
++    NgspiceWidget._on_process_started(widget)
++
++    widget._clear_console_log.assert_called_once()
++    widget._clear_error_log.assert_called_once()
++
++
++@pytest.mark.parametrize(
++    "succeeded, cancelled, saved",
++    [
++        (True, False, True),  # clean run: kept for the Doctor
++        (False, False, False),  # failed: ngspice_error.log covers it
++        (True, True, False),  # user cancelled
++    ],
++)
++def test_console_is_saved_only_for_successful_runs(
++    tmp_path, succeeded, cancelled, saved
++):
++    widget = _widget(tmp_path, succeeded=succeeded, cancelled=cancelled)
++
++    NgspiceWidget.finish_simulation(
++        widget, 0, QtCore.QProcess.ExitStatus.NormalExit, MagicMock(), False
++    )
++
++    assert widget._write_console_log.called is saved

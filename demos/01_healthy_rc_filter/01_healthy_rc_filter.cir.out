@@ -1,0 +1,20 @@
+* RC low-pass filter, 1 kHz input (healthy reference)
+v1 in gnd sin(0 1 1k 0 0)
+r1 in out 1k
+c1 out gnd 100n
+.tran 10e-06 5e-03 0e-03
+
+* Control Statements 
+.control
+set width=1000
+run
+print allv > plot_data_v.txt
+print alli > plot_data_i.txt
+set filetype=ascii
+write plot_data.raw
+if $?batchmode = 0
+  plot v(in)
+  plot v(out)
+end
+.endc
+.end

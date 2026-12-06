@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# ngspice by-products the Doctor does not read (plot_data.raw and the
+# console log of each demo are kept: the tests use them)
+demos/*/plot_data_v.txt
+demos/*/plot_data_i.txt
+demos/*/*[0-9a-z].raw
+!demos/*/plot_data.raw
+*.doctor.cir.out

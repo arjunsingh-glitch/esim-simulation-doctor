@@ -1,0 +1,19 @@
+* RC low-pass Bode plot, but the source has no AC magnitude
+v1 in gnd sin(0 1 1k 0 0)
+r1 in out 1k
+c1 out gnd 100n
+.ac dec 10 1 1meg
+
+* Control Statements 
+.control
+set width=1000
+run
+print allv > plot_data_v.txt
+print alli > plot_data_i.txt
+set filetype=ascii
+write plot_data.raw
+if $?batchmode = 0
+  plot v(out)
+end
+.endc
+.end

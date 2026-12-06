@@ -1,0 +1,57 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: * common-emitter amplifier driven too hard
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+Initial Transient Solution
+--------------------------
+
+Node                                   Voltage
+----                                   -------
+vcc                                         12
+in                                           0
+base                                   1.76842
+collector                              1.22063
+emitter                                1.08692
+v1#branch                                    0
+vcc#branch                         -0.00511741
+
+
+No. of Data Rows : 509
+ASCII raw file "plot_data.raw"
+ASCII raw file "04_clipping_amplifier.raw"
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+No. of Data Columns : 8  
+
+Initial Transient Solution
+--------------------------
+
+Node                                   Voltage
+----                                   -------
+vcc                                         12
+in                                           0
+base                                   1.76842
+collector                              1.22063
+emitter                                1.08692
+v1#branch                                    0
+vcc#branch                         -0.00511741
+
+
+No. of Data Rows : 509
+
+Total analysis time (seconds) = 0.0121216
+
+Total elapsed time (seconds) = 0.034 
+
+Total DRAM available = 11995.867 MB.
+DRAM currently available = 4021.809 MB.
+Maximum ngspice program size =    9.891 MB.
+Current ngspice program size =    9.859 MB.
+

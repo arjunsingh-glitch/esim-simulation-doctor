@@ -1,0 +1,29 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: * rc low-pass bode plot, but the source has no ac magnitude
+
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+No. of Data Rows : 61
+ASCII raw file "plot_data.raw"
+ASCII raw file "02_ac_without_ac_source.raw"
+Doing analysis at TEMP = 27.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+No. of Data Columns : 4  
+
+No. of Data Rows : 61
+
+Total analysis time (seconds) = 0.0015653
+
+Total elapsed time (seconds) = 0.009 
+
+Total DRAM available = 11995.867 MB.
+DRAM currently available = 4039.301 MB.
+Maximum ngspice program size =    9.797 MB.
+Current ngspice program size =    9.797 MB.
+

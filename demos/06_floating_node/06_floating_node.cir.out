@@ -1,0 +1,21 @@
+* Two coupling capacitors in series leave node mid with no DC path
+v1 in gnd sin(0 1 1k 0 0)
+r1 in a 1k
+c1 a mid 1u
+c2 mid out 1u
+rl out gnd 10k
+.tran 10e-06 5e-03 0e-03
+
+* Control Statements 
+.control
+set width=1000
+run
+print allv > plot_data_v.txt
+print alli > plot_data_i.txt
+set filetype=ascii
+write plot_data.raw
+if $?batchmode = 0
+  plot v(out)
+end
+.endc
+.end

@@ -1,0 +1,25 @@
+* Common-emitter amplifier driven too hard
+vcc vcc gnd dc 12
+v1 in gnd sin(0 0.5 1k 0 0)
+cin in base 10u
+r1 vcc base 47k
+r2 base gnd 10k
+rc vcc collector 2.2k
+re emitter gnd 220
+q1 collector base emitter bc547
+.model bc547 npn(is=1.8e-14 bf=400 vaf=80 cjc=4p cje=9p tf=0.5n)
+.tran 10e-06 5e-03 0e-03
+
+* Control Statements 
+.control
+set width=1000
+run
+print allv > plot_data_v.txt
+print alli > plot_data_i.txt
+set filetype=ascii
+write plot_data.raw
+if $?batchmode = 0
+  plot v(collector)
+end
+.endc
+.end
