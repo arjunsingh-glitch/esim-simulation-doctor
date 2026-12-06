@@ -7,6 +7,7 @@ from helpers import linspace, raw_text, sine, write_project
 from sim_doctor import diagnose, explain, offline_explanation
 from sim_doctor.console import check_console
 from sim_doctor.explain import ask_ollama, build_prompt
+from sim_doctor.findings import INFO, WARNING
 from sim_doctor.report import find_netlist
 
 NET = """* rc
@@ -106,6 +107,24 @@ def test_prompt_carries_findings_and_netlist(tmp_path):
     report = diagnose(str(write_project(tmp_path, NET)))
     prompt = build_prompt(report)
     assert "SD-L06" in prompt and "r1 in out 1k" in prompt
+
+
+def test_prompt_is_short_and_puts_netlist_problems_first(tmp_path):
+    """The assistant gives the model a 1024-token window: the prompt keeps
+    only circuit lines, leaves notes out and lists likely causes first."""
+    from sim_doctor.findings import Finding
+
+    report = diagnose(str(write_project(tmp_path, NET)))
+    report.findings = [
+        Finding("SD-H06", WARNING, "huge current", "d", "s", "post-run"),
+        Finding("SD-C02", INFO, "gmin stepping", "d", "s", "post-run"),
+        Finding("SD-L10", WARNING, "1M is milli", "d", "s", "pre-run"),
+    ]
+    prompt = build_prompt(report)
+    assert prompt.index("SD-L10") < prompt.index("SD-H06")
+    assert "SD-C02" not in prompt
+    assert ".control" not in prompt and "plot" not in prompt.lower()
+    assert "r1 in out 1k" in prompt
 
 
 def test_no_ollama_falls_back_to_offline_text(tmp_path):

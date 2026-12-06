@@ -151,7 +151,7 @@ tests.
 ## Tests
 
 ```
-python -m pytest            # 110 tests; the fix round-trips need ngspice
+python -m pytest            # 111 tests; the fix round-trips need ngspice
 python tools/run_ngspice.py demos/*                   # re-simulate the demos
 python tools/check_examples.py list.txt --root eSim/Examples --details
 python -m flake8 sim_doctor tools tests               # 0 problems

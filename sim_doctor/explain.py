@@ -13,41 +13,56 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
-from .findings import ERROR, WARNING
+from .findings import ERROR, INFO, WARNING
 from .report import Report
 
 OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5:3b"
-MAX_NETLIST_LINES = 60
+MAX_NETLIST_LINES = 30
 
 SYSTEM_PROMPT = (
-    "You are the Simulation Doctor inside eSim, an open-source circuit design"
-    " tool that uses KiCad and ngspice. A student just simulated a circuit."
-    " Automatic checks found the problems listed below; they are measured"
-    " facts. Explain them in simple words: for each one say what it means for"
-    " the circuit and exactly what to change in eSim. Use only the facts"
-    " given. Do not invent component names, values or results. If one problem"
-    " is the cause of others (for example a wrong resistor value causing a"
-    " huge supply current), say so first. Be brief: one short paragraph per"
-    " problem, most serious first."
+    "You are the Simulation Doctor inside eSim. A student's simulation"
+    " finished without an error, but automatic checks found the problems"
+    " listed below. They are measured facts. For each problem, write at"
+    " most three short sentences: what it means for the circuit, then"
+    " exactly what to change in eSim. Use only the facts and the netlist"
+    " given; do not guess other causes and do not invent values. If one"
+    " problem causes another, say so. Write each problem once and do not"
+    " repeat yourself. Keep the whole answer under 150 words."
 )
 
 
 def build_prompt(report: Report) -> str:
-    """Turn a report into the prompt the language model answers."""
-    lines = ["Problems found by the Simulation Doctor:"]
-    for i, f in enumerate(report.findings, 1):
-        lines.append(f"{i}. [{f.severity.upper()} {f.code}] {f.title}")
+    """Turn a report into the prompt the language model answers.
+
+    The netlist part keeps only the circuit and analysis lines: the
+    assistant gives the model a small context window, and a prompt that
+    fills it makes a small model lose the instructions and repeat itself.
+    """
+    # Netlist problems first: they are usually the cause of what the
+    # results show. Notes are left out when there are real problems,
+    # to keep the prompt short; the findings card still shows them.
+    findings = [f for f in report.findings if f.severity != INFO]
+    findings = findings or list(report.findings)
+    findings.sort(key=lambda f: f.stage != "pre-run")
+    lines = [f"The Simulation Doctor found {len(findings)} problem(s):"]
+    for i, f in enumerate(findings, 1):
+        lines.append(f"{i}. {f.title} ({f.code})")
         lines.append(f"   Facts: {f.detail}")
         lines.append(f"   Known fix: {f.suggestion}")
     if report.netlist is not None:
-        body = [
-            line
-            for line in report.netlist.lines
-            if line.strip() and not line.startswith("*")
-        ]
+        body = []
+        in_control = False
+        for line in report.netlist.lines[1:]:  # line 1 is the title
+            low = line.strip().lower()
+            if low.startswith(".control"):
+                in_control = True
+            if not in_control and low and not low.startswith(("*", ".end")):
+                body.append(line.strip())
+            if low.startswith(".endc"):
+                in_control = False
         lines.append("")
-        lines.append("Netlist (first lines):")
+        lines.append("Netlist:")
         lines.extend(body[:MAX_NETLIST_LINES])
     return "\n".join(lines)
 
